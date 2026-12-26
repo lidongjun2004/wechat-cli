@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wechat-cli"
+version = "0.1.0"
+description = "Read-only CLI for searching, inspecting, and parsing local decrypted WeChat 4.x SQLite databases"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+  { name = "lidongjun2004", email = "litongjun20040927@outlook.com" },
+]
+keywords = ["wechat", "cli", "sqlite", "readonly", "json", "ai-agent"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: End Users/Desktop",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "zstandard>=0.22.0",
+]
+
+[project.optional-dependencies]
+silk = ["pilk>=0.2.4"]
+dev = [
+  "pytest>=8.0.0",
+  "ruff>=0.8.0",
+]
+
+[project.scripts]
+wechat-cli = "wechat_cli.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/lidongjun2004/wechat-cli"
+Repository = "https://github.com/lidongjun2004/wechat-cli"
+Issues = "https://github.com/lidongjun2004/wechat-cli/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wechat_cli"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
