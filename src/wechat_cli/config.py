@@ -10,8 +10,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_DB_DIR = Path("~/.local/share/wechat-mcp/decrypted")
+DEFAULT_CLI_DB_DIR = Path("~/.local/share/wechat-cli/decrypted")
+DEFAULT_LEGACY_DB_DIR = Path("~/.local/share/wechat-mcp/decrypted")
 DEFAULT_CONFIG_PATH = Path("~/.config/wechat-cli/config.json")
+DEFAULT_CLI_KEYS_PATH = Path("~/.config/wechat-cli/keys.json")
+DEFAULT_LEGACY_KEYS_PATH = Path("~/.config/wechat-mcp/keys.json")
+
+WECHAT_XWECHAT_ROOT = Path(
+    "~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
+)
 
 MODEL_SEARCH_DIRS = (
     Path("~/.config/wechat-cli/models"),
@@ -67,6 +74,9 @@ class AppConfig:
     config_exists: bool
     config_mode_ok: bool
     config_mode_octal: str | None
+    keys_path: Path | None
+    source_db_dir: Path | None
+    account_dir: Path | None
     whisper_bin: Path | None
     whisper_model: Path | None
     privacy: PrivacyConfig
@@ -77,6 +87,65 @@ def _coerce_str_set(raw: Any) -> frozenset[str]:
     if not isinstance(raw, list):
         return frozenset()
     return frozenset(str(item).strip() for item in raw if str(item).strip())
+
+
+def discover_wechat_source_dir(explicit: str | None = None) -> tuple[Path | None, Path | None]:
+    """Locate the active WeChat 4.x encrypted db_storage directory and its parent account_dir."""
+    for raw in (explicit, os.environ.get("WECHAT_CLI_SOURCE_DIR")):
+        if raw:
+            p = Path(raw).expanduser()
+            if p.is_dir():
+                if (p / "db_storage").is_dir():
+                    return p / "db_storage", p
+                return p, p.parent
+
+    root = WECHAT_XWECHAT_ROOT.expanduser()
+    if not root.is_dir():
+        return None, None
+
+    candidates: list[tuple[float, Path, Path]] = []
+    for entry in root.iterdir():
+        if not entry.is_dir() or entry.name in ("all_users", "WMPF"):
+            continue
+        db_storage = entry / "db_storage"
+        sess = db_storage / "session" / "session.db"
+        if sess.is_file():
+            try:
+                mtime = sess.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            candidates.append((mtime, db_storage, entry))
+    if not candidates:
+        return None, None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, best_db_storage, best_acct = candidates[0]
+    return best_db_storage, best_acct
+
+
+def discover_keys_path(explicit: str | None = None) -> Path | None:
+    """Locate keys.json from CLI override, env var, wechat-cli config, or legacy wechat-mcp."""
+    for raw in (explicit, os.environ.get("WECHAT_CLI_KEYS_FILE")):
+        if raw:
+            p = Path(raw).expanduser()
+            return p
+    cli_keys = DEFAULT_CLI_KEYS_PATH.expanduser()
+    if cli_keys.is_file():
+        return cli_keys
+    legacy_keys = DEFAULT_LEGACY_KEYS_PATH.expanduser()
+    if legacy_keys.is_file():
+        return legacy_keys
+    return None
+
+
+def discover_default_db_dir() -> Path:
+    """Prefer independent wechat-cli decrypted directory when populated; fallback to legacy path."""
+    cli_dir = DEFAULT_CLI_DB_DIR.expanduser()
+    if (cli_dir / "session" / "session.db").is_file() or (cli_dir / "contact" / "contact.db").is_file():
+        return cli_dir
+    legacy_dir = DEFAULT_LEGACY_DB_DIR.expanduser()
+    if legacy_dir.is_dir():
+        return legacy_dir
+    return cli_dir
 
 
 def discover_whisper_bin(explicit: str | None = None) -> Path | None:
@@ -131,6 +200,8 @@ def discover_whisper_model(explicit: str | None = None) -> Path | None:
 def load_config(
     db_dir_override: str | None = None,
     config_path_override: str | None = None,
+    keys_path_override: str | None = None,
+    source_dir_override: str | None = None,
     whisper_bin_override: str | None = None,
     whisper_model_override: str | None = None,
 ) -> AppConfig:
@@ -173,9 +244,25 @@ def load_config(
         db_dir_override
         or os.environ.get("WECHAT_CLI_DB_DIR")
         or (str(data["db_dir"]) if data.get("db_dir") else None)
-        or str(DEFAULT_DB_DIR)
     )
-    db_dir = Path(raw_db_dir).expanduser()
+    db_dir = Path(raw_db_dir).expanduser() if raw_db_dir else discover_default_db_dir()
+
+    keys_path = discover_keys_path(
+        keys_path_override or (str(data["keys_file"]) if data.get("keys_file") else None)
+    )
+    if keys_path and keys_path.is_file():
+        try:
+            kmode = stat.S_IMODE(keys_path.stat().st_mode)
+            if kmode & 0o077:
+                warnings.append(
+                    f"Keys file permissions are 0o{kmode:03o}; recommend chmod 600 {keys_path}"
+                )
+        except OSError:
+            pass
+
+    source_db_dir, account_dir = discover_wechat_source_dir(
+        source_dir_override or (str(data["source_dir"]) if data.get("source_dir") else None)
+    )
 
     privacy = PrivacyConfig(
         excluded_chats=_coerce_str_set(data.get("excluded_chats")),
@@ -196,6 +283,9 @@ def load_config(
         config_exists=config_exists,
         config_mode_ok=config_mode_ok,
         config_mode_octal=config_mode_octal,
+        keys_path=keys_path,
+        source_db_dir=source_db_dir,
+        account_dir=account_dir,
         whisper_bin=whisper_bin,
         whisper_model=whisper_model,
         privacy=privacy,
@@ -203,16 +293,22 @@ def load_config(
     )
 
 
-def write_default_config(config_path: Path | None = None, overwrite: bool = False) -> Path:
-    """Create a starter config.json with 0600 permissions."""
+def write_default_config(
+    config_path: Path | None = None,
+    overwrite: bool = False,
+    db_dir: str | None = None,
+    excluded_chats: list[str] | None = None,
+    todo_only_chats: list[str] | None = None,
+) -> Path:
+    """Create a config.json with strict 0600 permissions."""
     target = (config_path or DEFAULT_CONFIG_PATH).expanduser()
     if target.exists() and not overwrite:
         raise FileExistsError(f"Config already exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     template = {
-        "db_dir": "~/.local/share/wechat-mcp/decrypted",
-        "excluded_chats": [],
-        "todo_only_chats": [],
+        "db_dir": db_dir or str(DEFAULT_CLI_DB_DIR),
+        "excluded_chats": excluded_chats or [],
+        "todo_only_chats": todo_only_chats or [],
     }
     payload = json.dumps(template, ensure_ascii=False, indent=2) + "\n"
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

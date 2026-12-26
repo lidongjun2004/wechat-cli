@@ -119,6 +119,18 @@ class ContactInfo:
 
 
 @dataclass(frozen=True)
+class ChatCandidate:
+    """Ranked candidate returned when resolving a chat query."""
+
+    username: str
+    display_name: str
+    chat_type: str
+    match_rank: int
+    last_timestamp: int
+    has_session: bool
+
+
+@dataclass(frozen=True)
 class DatabaseInventory:
     """Discovered database files inside a decrypted WeChat 4.x directory."""
 
@@ -126,12 +138,14 @@ class DatabaseInventory:
     message_dbs: tuple[Path, ...]
     biz_message_dbs: tuple[Path, ...]
     media_dbs: tuple[Path, ...]
+    fts_db: Path | None
     contact_db: Path | None
     session_db: Path | None
     sns_db: Path | None
     solitaire_db: Path | None
     general_db: Path | None
     favorite_db: Path | None
+    hardlink_db: Path | None
 
 
 def _find_single_db(db_dir: Path, rel_candidates: tuple[str, ...]) -> Path | None:
@@ -169,12 +183,14 @@ def discover_databases(db_dir: Path) -> DatabaseInventory:
         message_dbs=_find_sharded_dbs(db_dir, "message"),
         biz_message_dbs=_find_sharded_dbs(db_dir, "biz_message"),
         media_dbs=_find_sharded_dbs(db_dir, "media"),
+        fts_db=_find_single_db(db_dir, ("message/message_fts.db", "message_fts.db")),
         contact_db=_find_single_db(db_dir, ("contact/contact.db", "contact.db")),
         session_db=_find_single_db(db_dir, ("session/session.db", "session.db")),
         sns_db=_find_single_db(db_dir, ("sns/sns.db", "sns.db")),
         solitaire_db=_find_single_db(db_dir, ("solitaire/solitaire.db", "solitaire.db")),
         general_db=_find_single_db(db_dir, ("general/general.db", "general.db")),
         favorite_db=_find_single_db(db_dir, ("favorite/favorite.db", "favorite.db")),
+        hardlink_db=_find_single_db(db_dir, ("hardlink/hardlink.db", "hardlink.db")),
     )
 
 
@@ -186,7 +202,9 @@ class WeChatStore:
         self.inventory = discover_databases(db_dir)
         self._contacts: dict[str, ContactInfo] | None = None
         self._no_contact_titles: dict[str, str] | None = None
+        self._session_activity: dict[str, int] | None = None
         self._md5_map: dict[str, str] | None = None
+        self._table_shard_index: dict[str, list[Path]] | None = None
 
     def contacts(self) -> dict[str, ContactInfo]:
         """Load contact table into memory (lazy, read-only)."""
@@ -238,6 +256,25 @@ class WeChatStore:
         self._no_contact_titles = result
         return result
 
+    def session_activity(self) -> dict[str, int]:
+        """Return mapping of session username -> last_timestamp from session.db."""
+        if self._session_activity is not None:
+            return self._session_activity
+        result: dict[str, int] = {}
+        if self.inventory.session_db and self.inventory.session_db.is_file():
+            with open_readonly_db(self.inventory.session_db) as conn:
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='SessionTable'"
+                ).fetchone()
+                if exists:
+                    for username, last_ts, sort_ts in conn.execute(
+                        "SELECT username, last_timestamp, sort_timestamp FROM SessionTable"
+                    ).fetchall():
+                        if username:
+                            result[str(username)] = int(last_ts or sort_ts or 0)
+        self._session_activity = result
+        return result
+
     def display_name(self, username: str) -> str:
         """Resolve best human-readable name for a WeChat username."""
         if not username:
@@ -254,6 +291,21 @@ class WeChatStore:
 
     def chat_type(self, username: str) -> str:
         """Infer chat category: group, biz, or dm."""
+        if username in {
+            "brandservicesessionholder",
+            "brandsessionholder",
+            "notifymessage",
+            "newsapp",
+            "weixin",
+            "tmessage",
+            "qmessage",
+            "qqmail",
+            "fmessage",
+            "floatbottle",
+            "medianote",
+            "mphelper",
+        }:
+            return "biz"
         contact = self.contacts().get(username)
         if contact is not None:
             return contact.chat_type
@@ -272,15 +324,8 @@ class WeChatStore:
             mapping[md5_hex(username)] = username
         for username in self.no_contact_titles():
             mapping.setdefault(md5_hex(username), username)
-        if self.inventory.session_db and self.inventory.session_db.is_file():
-            with open_readonly_db(self.inventory.session_db) as conn:
-                exists = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='SessionTable'"
-                ).fetchone()
-                if exists:
-                    for (username,) in conn.execute("SELECT username FROM SessionTable").fetchall():
-                        if username:
-                            mapping.setdefault(md5_hex(str(username)), str(username))
+        for username in self.session_activity():
+            mapping.setdefault(md5_hex(username), username)
         for shard in (*self.inventory.message_dbs, *self.inventory.biz_message_dbs):
             with open_readonly_db(shard) as conn:
                 exists = conn.execute(
@@ -313,65 +358,122 @@ class WeChatStore:
         ).fetchall()
         return [str(r[0]) for r in rows]
 
-    def resolve_chat(self, query: str) -> str | None:
-        """Resolve a chat identifier by exact username, exact name, or substring match."""
+    def table_shard_index(self) -> dict[str, list[Path]]:
+        """Build lazy index of Msg_<md5> -> list of shard paths containing that table."""
+        if self._table_shard_index is not None:
+            return self._table_shard_index
+        index: dict[str, list[Path]] = {}
+        for shard in (*self.inventory.message_dbs, *self.inventory.biz_message_dbs):
+            with open_readonly_db(shard) as conn:
+                for tname in self.list_msg_tables(conn):
+                    index.setdefault(tname, []).append(shard)
+        self._table_shard_index = index
+        return index
+
+    def resolve_chat_candidates(
+        self,
+        query: str,
+        exact: bool = False,
+        require_messages: bool = False,
+    ) -> list[ChatCandidate]:
+        """Return ranked chat candidates ordered by match specificity and session recency."""
         q = query.strip()
         if not q:
-            return None
+            return []
 
         contacts = self.contacts()
-        if q in contacts:
-            return q
+        no_contact = self.no_contact_titles()
+        activity = self.session_activity()
+        msg_tables = self.table_shard_index() if require_messages else None
 
-        # Check sessions / Name2Id exact match (e.g. gh_3dfda90e39d6 or unknown group)
-        if q in self.no_contact_titles():
-            return q
-        all_known = set(self.md5_to_username().values())
-        if q in all_known:
-            return q
+        def _has_msg(uname: str) -> bool:
+            if msg_tables is None:
+                return True
+            return f"Msg_{md5_hex(uname)}" in msg_tables
+
+        # 0. Exact username match (always rank 0)
+        all_known = set(contacts) | set(no_contact) | set(activity)
+        if q in all_known or (q == "gh_3dfda90e39d6"):
+            return [
+                ChatCandidate(
+                    username=q,
+                    display_name=self.display_name(q),
+                    chat_type=self.chat_type(q),
+                    match_rank=0,
+                    last_timestamp=activity.get(q, 0),
+                    has_session=q in activity,
+                )
+            ]
 
         ql = q.lower()
-        # Exact case-insensitive match on remark / nick_name / alias
+        candidates: list[ChatCandidate] = []
+        seen: set[str] = set()
+
+        def _add(uname: str, rank: int) -> None:
+            if uname in seen:
+                return
+            if require_messages and not _has_msg(uname):
+                return
+            seen.add(uname)
+            candidates.append(
+                ChatCandidate(
+                    username=uname,
+                    display_name=self.display_name(uname),
+                    chat_type=self.chat_type(uname),
+                    match_rank=rank,
+                    last_timestamp=activity.get(uname, 0),
+                    has_session=uname in activity,
+                )
+            )
+
+        # Rank 1: exact case-insensitive match on remark / nick_name / alias / no_contact title
         for c in contacts.values():
             if ql in (c.remark.lower(), c.nick_name.lower(), c.alias.lower()):
-                return c.username
-        for uname, title in self.no_contact_titles().items():
+                _add(c.username, 1)
+        for uname, title in no_contact.items():
             if title.lower() == ql:
-                return uname
+                _add(uname, 1)
+        if ql == "微信支付":
+            _add("gh_3dfda90e39d6", 1)
 
-        # Substring match prioritizing remark, then nick_name, then alias, then username
-        scored: list[tuple[int, str]] = []
-        for c in contacts.values():
-            if ql in c.remark.lower():
-                scored.append((0, c.username))
-            elif ql in c.nick_name.lower():
-                scored.append((1, c.username))
-            elif ql in c.alias.lower():
-                scored.append((2, c.username))
-            elif ql in c.username.lower():
-                scored.append((3, c.username))
-        for uname, title in self.no_contact_titles().items():
-            if ql in title.lower():
-                scored.append((1, uname))
-        if scored:
-            scored.sort(key=lambda item: (item[0], item[1]))
-            return scored[0][1]
-        return None
+        if not exact and not candidates:
+            # Rank 2: substring match on remark / display title
+            # Rank 3: substring match on nick_name / alias / username
+            for c in contacts.values():
+                if ql in c.remark.lower():
+                    _add(c.username, 2)
+                elif ql in c.nick_name.lower() or ql in c.alias.lower():
+                    _add(c.username, 3)
+                elif ql in c.username.lower():
+                    _add(c.username, 4)
+            for uname, title in no_contact.items():
+                if ql in title.lower():
+                    _add(uname, 2)
+            for uname in activity:
+                if ql in uname.lower():
+                    _add(uname, 4)
+
+        # Prioritize active sessions (with messages) and most recent last_timestamp
+        candidates.sort(
+            key=lambda c: (
+                c.match_rank,
+                0 if c.has_session else 1,
+                -c.last_timestamp,
+                c.display_name,
+                c.username,
+            )
+        )
+        return candidates
+
+    def resolve_chat(self, query: str, exact: bool = False) -> str | None:
+        """Resolve best single chat username (active sessions prioritized)."""
+        cands = self.resolve_chat_candidates(query, exact=exact, require_messages=False)
+        return cands[0].username if cands else None
 
     def find_chat_shards(self, username: str, include_biz: bool = True) -> list[tuple[Path, str]]:
         """Locate all (shard_path, table_name) pairs holding messages for a chat."""
         table_name = f"Msg_{md5_hex(username)}"
-        shards = list(self.inventory.message_dbs)
-        if include_biz:
-            shards.extend(self.inventory.biz_message_dbs)
-
-        matches: list[tuple[Path, str]] = []
-        for shard in shards:
-            with open_readonly_db(shard) as conn:
-                row = conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-                    (table_name,),
-                ).fetchone()
-                if row:
-                    matches.append((shard, table_name))
-        return matches
+        shards = self.table_shard_index().get(table_name, [])
+        if not include_biz:
+            shards = [p for p in shards if not p.name.startswith("biz_message_")]
+        return [(shard, table_name) for shard in shards]

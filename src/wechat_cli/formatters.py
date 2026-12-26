@@ -11,11 +11,22 @@ def format_json(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
+def format_ambiguous_chat(query: str, candidates: list[dict[str, Any]]) -> str:
+    lines = [f"Ambiguous chat query `{query}` matched multiple chats. Please be more specific or pass exact username:"]
+    for c in candidates:
+        t = c.get("last_time") or "no recent activity"
+        lines.append(f"  - {c['display_name']} `{c['username']}` ({c['chat_type']}, last: {t})")
+    return "\n".join(lines)
+
+
 def format_doctor(data: dict[str, Any]) -> str:
     lines: list[str] = []
     status = "OK" if data["ok"] else "ISSUES FOUND"
     lines.append(f"# wechat-cli doctor [{status}]")
     lines.append(f"- DB directory: `{data['db_dir']}` ({'exists' if data['db_dir_exists'] else 'missing'})")
+    sync = data["sync"]
+    lines.append(f"- Keys file: `{sync['keys_path'] or 'missing'}` ({'ready' if sync['keys_exists'] else 'missing'})")
+    lines.append(f"- Encrypted source: `{sync['source_db_dir'] or 'not detected'}` ({'ready' if sync['source_exists'] else 'missing'})")
     lines.append("")
     lines.append("## Databases")
     for name, info in data["databases"].items():
@@ -52,6 +63,39 @@ def format_doctor(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_keys_verify(data: dict[str, Any]) -> str:
+    status = "OK" if data["ok"] else "FAILED"
+    lines = [
+        f"# wechat-cli keys verify [{status}]",
+        f"- Keys file: `{data['keys_path']}`",
+        f"- Verified: {data['verified_ok']}/{data['total_keys']} OK, {data['missing_source']} missing source, {data['failed']} failed",
+        f"- Image keys: aes={'yes' if data['has_image_aes_key'] else 'no'}, xor={'yes' if data['has_image_xor_key'] else 'no'}",
+    ]
+    for item in data["databases"]:
+        if not item["ok"]:
+            err = f" ({item['error']})" if item.get("error") else ""
+            lines.append(f"- FAIL `{item['db']}`: {item['status']}{err}")
+    return "\n".join(lines)
+
+
+def format_sync(data: dict[str, Any]) -> str:
+    status = "OK" if data["ok"] else "ERRORS"
+    lines = [
+        f"# wechat-cli sync [{status}] ({data['total_ms']:.1f} ms)",
+        f"- Target: `{data['target_db_dir']}`",
+        f"- Synced: {data['synced']} | Skipped: {data['skipped']} | Errors: {data['errors']}",
+    ]
+    for item in data["databases"]:
+        if item["mode"] != "skipped":
+            if item["mode"] == "error":
+                lines.append(f"- ERROR `{item['db']}`: {item.get('error', '')}")
+            else:
+                lines.append(
+                    f"- `{item['db']}`: {item['mode']} ({item['pages_decrypted']} pages, {item['wal_frames']} wal frames, {item['ms']} ms)"
+                )
+    return "\n".join(lines)
+
+
 def format_chats(data: dict[str, Any]) -> str:
     chats = data["chats"]
     lines = [f"# Chats ({len(chats)})"]
@@ -67,6 +111,22 @@ def format_chats(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_unread(data: dict[str, Any]) -> str:
+    lines = [f"# Unread Chats ({data['count']} chats, {data['total_unread']} unread messages)"]
+    for item in data["chats"]:
+        boundary = f" [BOUNDARY: {item['privacy_boundary']}]" if item.get("privacy_boundary") else ""
+        lines.append(
+            f"\n## {item['display_name']} `{item['username']}` ({item['chat_type']}, {item['unread_count']} unread){boundary}"
+        )
+        if item.get("privacy_notice"):
+            lines.append(f"> {item['privacy_notice']}")
+        for m in item["messages"]:
+            sender = m.get("sender_name") or m.get("sender") or ""
+            prefix = f"[{m['time']}] {sender}: " if sender else f"[{m['time']}] "
+            lines.append(f"- {prefix}{m['summary']}")
+    return "\n".join(lines)
+
+
 def format_messages(data: dict[str, Any]) -> str:
     header = f"# {data['chat_name']} (`{data['chat']}`) — {data['count']} messages"
     lines = [header]
@@ -79,8 +139,21 @@ def format_messages(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_context(data: dict[str, Any]) -> str:
+    lines = [f"# Context: {data['chat_name']} (`{data['chat']}`) — {data['count']} messages"]
+    if data.get("privacy_notice"):
+        lines.append(f"> {data['privacy_notice']}")
+    for m in data["messages"]:
+        marker = ">> " if m.get("is_anchor") else "   "
+        sender = m.get("sender_name") or m.get("sender") or ""
+        prefix = f"[{m['time']}] {sender}: " if sender else f"[{m['time']}] "
+        lines.append(f"{marker}{prefix}{m['summary']}")
+    return "\n".join(lines)
+
+
 def format_search(data: dict[str, Any]) -> str:
-    lines = [f"# Search `{data['query']}` — {data['count']} hits"]
+    engine = data.get("engine", "scan")
+    lines = [f"# Search `{data['query']}` — {data['count']} hits ({engine})"]
     for hit in data["results"]:
         boundary = f" [{hit['privacy_boundary']}]" if hit.get("privacy_boundary") else ""
         sender = f" ({hit['sender_name']})" if hit.get("sender_name") else ""
@@ -178,6 +251,40 @@ def format_friend_requests(data: dict[str, Any]) -> str:
         scene = f" [{r['scene_label']}]" if r.get("scene_label") else ""
         lines.append(
             f"- [{r['time']}] {arrow} {r['display_name']} `{r['username']}`{scene}: {r['content']}"
+        )
+    return "\n".join(lines)
+
+
+def format_favorites(data: dict[str, Any]) -> str:
+    lines = [f"# Favorites ({data['count']})"]
+    for item in data["favorites"]:
+        tags = f" [{', '.join(item['tags'])}]" if item.get("tags") else ""
+        src = f" ({item['from_name']})" if item.get("from_name") else ""
+        lines.append(
+            f"- [{item['time']}] #{item['local_id']} ({item['type']}){src}{tags}: {item['summary']}"
+        )
+    return "\n".join(lines)
+
+
+def format_media_files(data: dict[str, Any]) -> str:
+    lines = [f"# Media Files ({data['count']})"]
+    for f in data["files"]:
+        exists = "local" if f["exists"] else "missing"
+        lines.append(
+            f"- [{f['time']}] id={f['rowid']} | {f['file_name']} ({f['size_human']}, {exists})"
+        )
+        if f["path"]:
+            lines.append(f"  {f['path']}")
+    return "\n".join(lines)
+
+
+def format_media_images(data: dict[str, Any]) -> str:
+    lines = [f"# Media Images ({data['count']})"]
+    for img in data["images"]:
+        exists = "local" if img["exists"] else "missing"
+        chat_part = f" | {img['chat_name']}" if img.get("chat_name") else ""
+        lines.append(
+            f"- [{img['time']}] id={img['rowid']}{chat_part} | {img['file_name']} ({img['size_human']}, {exists})"
         )
     return "\n".join(lines)
 

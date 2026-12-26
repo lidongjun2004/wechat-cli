@@ -110,7 +110,7 @@ def _create_msg_table(conn: sqlite3.Connection, username: str) -> str:
 def synthetic_db_dir(tmp_path: Path) -> Path:
     """Create a complete synthetic decrypted WeChat 4.x SQLite directory tree."""
     base = tmp_path / "decrypted"
-    for sub in ("contact", "session", "message", "sns", "solitaire", "general", "favorite"):
+    for sub in ("contact", "session", "message", "sns", "solitaire", "general", "favorite", "hardlink"):
         (base / sub).mkdir(parents=True, exist_ok=True)
 
     cctx = zstandard.ZstdCompressor()
@@ -448,9 +448,102 @@ def synthetic_db_dir(tmp_path: Path) -> Path:
             ("user_new_02", make_fmessage_detail([("Hello there", 1735200120, 1)])),
         )
 
-    # 9. favorite.db
+    # 9. favorite.db (rich items + tags + excluded user item)
     with sqlite3.connect(base / "favorite" / "favorite.db") as conn:
-        conn.execute("CREATE TABLE fav_db_item (local_id INTEGER PRIMARY KEY, type INTEGER, content TEXT)")
+        conn.execute(
+            """
+            CREATE TABLE fav_db_item (
+                local_id INTEGER PRIMARY KEY,
+                type INTEGER,
+                update_time INTEGER,
+                content TEXT,
+                fromusr TEXT,
+                realchatname TEXT
+            )
+            """
+        )
+        conn.execute("CREATE TABLE fav_tag_db_item (local_id INTEGER PRIMARY KEY, name TEXT)")
+        conn.execute("CREATE TABLE fav_bind_tag_db_item (tag_local_id INTEGER, fav_local_id INTEGER)")
+        conn.execute("INSERT INTO fav_tag_db_item VALUES (1, 'algorithms')")
+        conn.execute("INSERT INTO fav_bind_tag_db_item VALUES (1, 1)")
+        conn.execute(
+            "INSERT INTO fav_db_item VALUES (1, 5, 1735200500, ?, 'user_alice', 'user_alice')",
+            (
+                "<favitem><title>Graph Theory Paper</title><source><link>https://example.com/graph</link></source></favitem>",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO fav_db_item VALUES (2, 18, 1735200450, ?, 'user_bob', 'room_study_001@chatroom')",
+            (
+                "<favitem><title>Study Note</title><datalist><dataitem><datadesc>Review DP problems</datadesc></dataitem></datalist></favitem>",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO fav_db_item VALUES (3, 1, 1735200600, '<favitem><desc>Secret Fav</desc></favitem>', 'user_private', 'user_private')"
+        )
+
+    # 10. message_fts.db (FTS5 shadow tables for fast multi-word search)
+    with sqlite3.connect(base / "message" / "message_fts.db") as conn:
+        conn.execute("CREATE TABLE name2id (username TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO name2id (rowid, username) VALUES (1, 'user_alice')")
+        conn.execute("INSERT INTO name2id (rowid, username) VALUES (2, 'user_bob')")
+        conn.execute("INSERT INTO name2id (rowid, username) VALUES (3, 'user_private')")
+        conn.execute("INSERT INTO name2id (rowid, username) VALUES (4, 'room_study_001@chatroom')")
+        conn.execute(
+            "CREATE TABLE message_fts_v4_0_content (id INTEGER PRIMARY KEY, c0, c1, c2, c3, c4, c5, c6)"
+        )
+        conn.executemany(
+            "INSERT INTO message_fts_v4_0_content VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, "Shall we meet at 9?", 1, 1, 1, 1, 1, 1735200001),
+                (2, "report_2026.pdf", 3, 3, (6 << 32) | 49, 1, 1, 1735200020),
+                (3, "Uploaded calculus slides", 1, 1, 1, 4, 2, 1735200400),
+                (4, "UniqueSecretToken999", 1, 1, 1, 3, 3, 1735200600),
+                (5, "明天九点楼下见", 10, 10, 34, 1, 1, 1735200090),
+            ],
+        )
+
+    # 11. hardlink.db (files & images)
+    with sqlite3.connect(base / "hardlink" / "hardlink.db") as conn:
+        conn.execute("CREATE TABLE dir2id (username TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO dir2id (rowid, username) VALUES (1, '2026-12')")
+        conn.execute("INSERT INTO dir2id (rowid, username) VALUES (2, ?)", (_md5("user_alice"),))
+        conn.execute("INSERT INTO dir2id (rowid, username) VALUES (3, ?)", (_md5("user_private"),))
+        conn.execute(
+            """
+            CREATE TABLE file_hardlink_info_v4 (
+                _rowid_ INTEGER PRIMARY KEY,
+                md5 TEXT,
+                file_name TEXT,
+                file_size INTEGER,
+                modify_time INTEGER,
+                dir1 INTEGER,
+                dir2 INTEGER
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE image_hardlink_info_v4 (
+                _rowid_ INTEGER PRIMARY KEY,
+                md5 TEXT,
+                file_name TEXT,
+                file_size INTEGER,
+                modify_time INTEGER,
+                dir1 INTEGER,
+                dir2 INTEGER
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO file_hardlink_info_v4 VALUES (1, 'md5file001', 'lecture_notes.pdf', 102400, 1735200500, 1, 0)"
+        )
+        conn.execute(
+            "INSERT INTO image_hardlink_info_v4 VALUES (10, 'md5img001', 'sample_photo.dat', 4096, 1735200510, 2, 1)"
+        )
+        conn.execute(
+            "INSERT INTO image_hardlink_info_v4 VALUES (11, 'md5img002', 'private_photo.dat', 4096, 1735200520, 3, 1)"
+        )
 
     return base
 

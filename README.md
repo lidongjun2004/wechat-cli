@@ -1,37 +1,39 @@
 # wechat-cli
 
-Fast, zero-intrusion, **read-only** CLI for searching, inspecting, and parsing local decrypted WeChat 4.x SQLite databases. Built for both daily human terminal use (checking bills, searching chats, reading Moments) and AI Agent automation via clean `--json` output.
+Fast, zero-intrusion, **read-only** CLI and independent **SQLCipher 4 incremental decryptor** for local WeChat 4.x SQLite databases. Built for both daily human terminal use (checking bills, searching chats, reading Moments/favorites, exporting media) and AI Agent automation via clean `--json` output.
 
 ## Key Features
 
-- **Strictly read-only**: Opens SQLite databases via `mode=ro&immutable=1` (falling back to `mode=ro` + `PRAGMA query_only=ON` when an active WAL exists). Never writes to, locks, or modifies WeChat databases.
-- **Full WeChat 4.x decoding**: Transparently decompresses WCDB zstd (`WCDB_CT=4`) message BLOBs and expands rich messages (link cards, mini-programs, files with sizes, quote replies, transfers, red packets, locations, merge-forwarded threads, and cached voice-to-text transcripts).
-- **Structured WeChat Pay & Biz cards**: Extracts merchants, amounts, currencies, payment methods, directions (expense/income/refund/summary), and totals from `gh_3dfda90e39d6` and service-account `mmreader/template_detail` cards.
-- **Moments, Solitaires & Friend Requests**: Reads `SnsTimeLine` (text, external links, POI locations, Finder cards), `SnsMessage_tmp3` interactions (likes/comments), group check-in `Solitaire_*` tables, and `FMessageTable` binary protobuf records.
-- **Offline Voice Decoding & Transcription**: Detects and extracts `#!OPUS_RAW_V1`, standard Ogg Opus, and `#!SILK_V3` blobs from `media_*.db`, decodes Opus directly via `libopus` (`ctypes`) to 16 kHz mono WAV, and transcribes offline with local `whisper.cpp` (`whisper-cli`).
-- **Local Privacy Boundaries**: Configure `excluded_chats` (completely hidden/blocked) and `todo_only_chats` (annotated with boundary notices) in `~/.config/wechat-cli/config.json` (`0600`).
+- **Independent MIT incremental sync (`sync` & `keys`)**: Reads existing SQLCipher 4 keys (`keys.json`, `0600`), snapshots encrypted WeChat databases via macOS APFS `clonefile` (zero-copy CoW — never locks or mutates WeChat storage), decrypts only changed DBs / WAL frames atomically into `~/.local/share/wechat-cli/decrypted`, and supports `--sync` on any query command or `--watch` / `launchd` background sync.
+- **Strictly read-only query engine**: Opens decrypted SQLite files via `mode=ro&immutable=1` (falling back to `mode=ro` + `PRAGMA query_only=ON`).
+- **Fast FTS5 shadow search + multi-word AND**: Queries WeChat's `message_fts.db` shadow tables (`message_fts_v4_*_content`) in parallel with `biz_message_*.db` (including WCDB zstd compressed cards), supporting space-separated multi-keyword AND matching with zero early-stop truncation.
+- **Full WeChat 4.x rich message expansion**: Transparently decompresses WCDB zstd (`WCDB_CT=4`) BLOBs and expands link cards, mini-programs, files with sizes, quote replies, transfers, red packets, locations, merge-forwarded threads, group solitaires, share cards, and cached voice transcripts.
+- **Structured WeChat Pay & Biz cards**: Extracts merchants, amounts, currencies, payment methods, directions (`expense`/`income`/`refund`/`summary`/`notice`), and totals from `gh_3dfda90e39d6` and service-account `mmreader/template_detail` cards.
+- **Daily & AI briefing essentials**:
+  - `unread`: Single-command unread chat aggregator with recent expanded messages + privacy notices.
+  - `context`: Surrounding messages around any `--server-id`, `--local-id`, or `--timestamp` anchor.
+  - `favorites`: Search and filter saved notes, links, files, and locations from `favorite.db`.
+  - `media`: Search indexed files/images via `hardlink.db` and decrypt WeChat 4.x V4 `.dat` (`070856320807` AES+XOR) or legacy XOR images.
+  - `moments`, `solitaires`, `friend-requests`: Full social & check-in coverage.
+- **Offline Voice Decoding & Transcription**: Decodes `#!OPUS_RAW_V1`, standard Ogg Opus (via `ctypes` `libopus`), and `#!SILK_V3` (via `pilk`) to 16 kHz mono WAV, with offline `whisper.cpp` transcription and batched cache lookup.
+- **Strict Local Privacy Boundaries**: Configure `excluded_chats` (blocked across every subcommand, exit code `2`) and `todo_only_chats` (annotated with boundary notices) in `~/.config/wechat-cli/config.json` (`0600`).
 
 ## Compatibility & License Note
 
-`wechat-cli` is an independent **MIT-licensed** read-only SQLite parser and CLI. It does **not** perform database decryption or memory key extraction; it reads already-decrypted WeChat 4.x SQLite directories produced by external tools.
-
-By default it auto-discovers `~/.local/share/wechat-mcp/decrypted` (standard nested layout: `message/message_*.db`, `message/biz_message_*.db`, `message/media_*.db`, `contact/contact.db`, `session/session.db`, `sns/sns.db`, `solitaire/solitaire.db`, `general/general.db`), or any custom path via `--db-dir`, `WECHAT_CLI_DB_DIR`, or `config.json`.
+`wechat-cli` is an independent **MIT-licensed** tool. It does **not** perform runtime debugger memory injection; `wechat-cli keys import` imports an existing local `keys.json` (with `0600` permissions), and `wechat-cli sync` performs standard SQLCipher 4 page/WAL decryption using `cryptography`.
 
 ## Installation
 
 Requires Python 3.10+.
 
 ```bash
-# Using uv (recommended)
-uv tool install git+https://github.com/lidongjun2004/wechat-cli.git
+# Recommended: install globally with SILK v3 support via uv
+uv tool install --with pilk git+https://github.com/lidongjun2004/wechat-cli.git
 
 # Or local editable install
 git clone https://github.com/lidongjun2004/wechat-cli.git
 cd wechat-cli
-uv pip install -e ".[dev]"
-
-# Optional: enable SILK v3 voice decoding
-uv pip install -e ".[silk]"
+uv tool install --editable --with pilk .
 ```
 
 For offline Opus voice decoding and transcription on macOS:
@@ -40,21 +42,32 @@ For offline Opus voice decoding and transcription on macOS:
 brew install opus whisper-cpp
 ```
 
-Place a `ggml-*.bin` Whisper model in `~/.config/wechat-cli/models/`, `~/.local/share/wechat-cli/models/`, `~/.local/share/wechat-mcp/models/`, or point `WECHAT_CLI_WHISPER_MODEL` to it.
+Place a `ggml-*.bin` Whisper model in `~/.config/wechat-cli/models/`, `~/.local/share/wechat-cli/models/`, or set `WECHAT_CLI_WHISPER_MODEL`.
+
+## Initial Setup & Incremental Sync
+
+```bash
+# 1. Initialize 0600 privacy config
+wechat-cli doctor --init-config
+
+# 2. Import and verify your local keys.json (0600)
+wechat-cli keys import ~/.config/wechat-mcp/keys.json
+wechat-cli keys verify
+
+# 3. Run incremental CoW decrypt sync into ~/.local/share/wechat-cli/decrypted
+wechat-cli sync
+wechat-cli doctor
+```
+
+To keep decrypted databases automatically fresh in the background, run `wechat-cli sync --watch --interval 30` or add a macOS `launchd` user agent (`~/Library/LaunchAgents/com.lidongjun.wechat-cli-sync.plist`) invoking `wechat-cli sync` every 60 seconds. You can also pass `--sync` to any query command (e.g., `wechat-cli --sync unread --json`) to refresh on demand.
 
 ## Privacy Configuration
 
-Initialize a `0600` config file:
-
-```bash
-wechat-cli doctor --init-config
-```
-
-Edit `~/.config/wechat-cli/config.json`:
+Edit `~/.config/wechat-cli/config.json` (`chmod 600`):
 
 ```json
 {
-  "db_dir": "~/.local/share/wechat-mcp/decrypted",
+  "db_dir": "~/.local/share/wechat-cli/decrypted",
   "excluded_chats": [
     "example_excluded_id"
   ],
@@ -64,68 +77,68 @@ Edit `~/.config/wechat-cli/config.json`:
 }
 ```
 
-- `excluded_chats`: Completely filtered out of `chats`, `messages`, `search`, `moments`, `solitaires`, and `voice`. Direct access exits with status code `2`.
-- `todo_only_chats`: Included with `"privacy_boundary": "todo_only"` and a clear notice reminding humans and AI Agents to extract action items only.
+- `excluded_chats`: Hidden and blocked across `chats`, `unread`, `messages`, `context`, `search`, `biz`, `moments`, `solitaires`, `friend-requests`, `favorites`, `media`, and `voice` (direct access exits with status code `2`).
+- `todo_only_chats`: Annotated with `"privacy_boundary": "todo_only"` and a notice instructing humans and AI Agents to extract action items only.
 
 ## Usage
 
-Every subcommand supports `--json`, `--db-dir <path>`, and `--config <path>`.
+Every subcommand supports `--json`, `--sync`, `--db-dir <path>`, and `--config <path>`.
 
 ```bash
-# 1. Environment & shard integrity check
+# Environment, keys & sync
 wechat-cli doctor
-wechat-cli doctor --json
+wechat-cli keys verify
+wechat-cli sync --json
 
-# 2. List recent chats / filter unread groups
+# Chats, unread aggregation, messages & anchor context
 wechat-cli chats --limit 20
-wechat-cli chats --type group --unread-only --json
-
-# 3. Read messages with rich content expansion
+wechat-cli unread --messages-per-chat 5 --json
 wechat-cli messages "Study Group" --since 7d --limit 50
-wechat-cli messages "Alice" --since 2026-12-01 --until 2026-12-26 --json
+wechat-cli context "Study Group" --server-id 1234567890 --before 10 --after 10
 
-# 4. Cross-shard search (message_*.db + biz_message_*.db, including zstd rows)
-wechat-cli search "invoice" --since 30d
+# Fast FTS5 + biz multi-word AND search
+wechat-cli search "invoice pdf" --since 30d
 wechat-cli search "slides" --chat "Study Group" --no-biz --json
 
-# 5. Structured WeChat Pay bills & summaries
+# WeChat Pay bills & service account cards
 wechat-cli pay --since 2026-12-01 --until 2026-12-31
 wechat-cli pay --merchant "Cafe" --direction expense --json
-
-# 6. Service / official account template cards & articles
 wechat-cli biz --since 7d --exclude-pay --json
-wechat-cli biz --account "Cloud Billing" --query "到期"
 
-# 7. Moments timeline & likes/comments interactions
+# Moments, solitaires, friend requests & favorites
 wechat-cli moments --limit 15
 wechat-cli moments --interactions --unread-only --json
-
-# 8. Group solitaires & friend requests
 wechat-cli solitaires --limit 10
 wechat-cli friend-requests --direction incoming --json
+wechat-cli favorites -q "paper" --type link --json
 
-# 9. Voice list, WAV extraction, and offline whisper.cpp transcription
+# Indexed files/images & V4 .dat image decryption
+wechat-cli media files -q "slides" --ext pdf --json
+wechat-cli media images --limit 20
+wechat-cli media export 10 -o ./decoded.jpg
+
+# Voice list, WAV extraction (OPUS_RAW_V1 + SILK_V3), and offline whisper.cpp transcription
 wechat-cli voice list --limit 10
 wechat-cli voice extract 1234567890 -o ./clip.wav
 wechat-cli voice transcribe 1234567890 --language zh --json
 ```
 
-## AI Agent Integration Example
-
-Designed for zero-friction shell pipelines (such as automated morning/noon/evening briefings):
+## AI Agent Integration Example (Daily Briefings)
 
 ```bash
-# Daily unread chats + recent bills + unread Moments interactions
-wechat-cli chats --unread-only --json
+# Refresh changed WAL frames once, then read structured JSON
+wechat-cli sync --json
+wechat-cli unread --messages-per-chat 5 --json
 wechat-cli pay --since yesterday --json
+wechat-cli biz --since 24h --exclude-pay --json
 wechat-cli moments --interactions --unread-only --json
 ```
 
 ## Development
 
 ```bash
-uv run pytest
-uv run ruff check src tests
+uv run --extra dev pytest -v
+uv run --extra dev ruff check src tests
 ```
 
 ## License

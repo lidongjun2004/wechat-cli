@@ -388,6 +388,11 @@ def _parse_appmsg(root: ET.Element, sub_type: int) -> ParsedMessage:
             },
         )
 
+    # Custom emoticon / sticker (8)
+    if effective_sub == 8:
+        md5_val = _text(appmsg, "emoticonmd5") or _text(appmsg, "emojiinfo/md5")
+        return ParsedMessage(kind="sticker", summary="[表情]", extra={"md5": md5_val})
+
     # Video channel / Finder feed (51)
     if effective_sub == 51:
         finder = appmsg.find("finderFeed")
@@ -398,6 +403,36 @@ def _parse_appmsg(root: ET.Element, sub_type: int) -> ParsedMessage:
             kind="finder",
             summary=summary,
             extra={"nickname": nickname, "description": desc},
+        )
+
+    # Group solitaire message (53)
+    if effective_sub == 53:
+        first_line = title.splitlines()[0].strip() if title else "群接龙"
+        return ParsedMessage(
+            kind="solitaire",
+            summary=f"[接龙] {first_line}",
+            extra={"title": title},
+        )
+
+    # Music / media share card (62 / 3 / 4)
+    if effective_sub in (3, 4, 62):
+        data_url = _text(appmsg, "dataurl") or url
+        label = "[音乐]" if effective_sub == 3 else "[分享卡片]"
+        summary = f"{label} {title}" if title else label
+        if des:
+            summary += f" - {des}"
+        return ParsedMessage(
+            kind="share_card",
+            summary=summary,
+            extra={"sub_type": effective_sub, "title": title, "description": des, "url": data_url},
+        )
+
+    # File uploading placeholder (74)
+    if effective_sub == 74:
+        return ParsedMessage(
+            kind="file",
+            summary=f"[文件] {title}" if title else "[文件]",
+            extra={"filename": title, "uploading": True},
         )
 
     # Template card inside mmreader
@@ -922,3 +957,125 @@ def parse_fmessage_detail(blob: bytes | None) -> list[dict[str, Any]]:
         if text or ts:
             entries.append({"text": text, "timestamp": ts, "is_sender": bool(is_sender)})
     return entries
+
+FAV_TYPE_MAP: dict[int, str] = {
+    1: "text",
+    2: "image",
+    3: "voice",
+    4: "video",
+    5: "link",
+    6: "location",
+    7: "music",
+    8: "file",
+    14: "chat_record",
+    16: "video_sight",
+    18: "note",
+    19: "miniprogram",
+    20: "finder",
+}
+
+
+def parse_favorite_item(
+    local_id: int,
+    fav_type: int,
+    update_time: int,
+    xml_content: str,
+    from_user: str = "",
+    real_chat: str = "",
+    tags: list[str] | None = None,
+) -> dict[str, Any]:
+    """Parse a favorite.db fav_db_item XML record into a structured dictionary."""
+    type_name = FAV_TYPE_MAP.get(fav_type, f"type_{fav_type}")
+    root = safe_parse_xml(xml_content)
+    if root is None:
+        return {
+            "local_id": local_id,
+            "type_code": fav_type,
+            "type": type_name,
+            "update_time": update_time,
+            "from_user": from_user,
+            "real_chat": real_chat,
+            "title": "",
+            "summary": xml_content.strip(),
+            "url": "",
+            "tags": tags or [],
+            "extra": {},
+        }
+
+    title = _text(root, "title") or _text(root, ".//weburlitem/pagetitle")
+    desc = _text(root, "desc") or _text(root, ".//weburlitem/pagedesc")
+    url = _text(root, ".//source/link") or _text(root, ".//weburlitem/clean_url")
+    src_from = from_user or _text(root, ".//source/fromusr")
+    src_chat = real_chat or _text(root, ".//source/realchatname")
+
+    extra: dict[str, Any] = {}
+    items = root.findall(".//datalist/dataitem")
+
+    if fav_type == 6:
+        loc = root.find(".//locitem")
+        poi = _text(loc, "poiname")
+        label = _text(loc, "label")
+        extra["location"] = {"poi_name": poi, "label": label}
+        summary = f"[位置] {' - '.join(p for p in (poi, label) if p)}"
+    elif fav_type == 8:
+        first = items[0] if items else None
+        fname = _text(first, "datatitle") or title
+        fmt = _text(first, "datafmt")
+        fsize_str = _text(first, "fullsize")
+        fsize = int(fsize_str) if fsize_str.isdigit() else None
+        extra.update({"filename": fname, "format": fmt, "size_bytes": fsize, "size_human": format_bytes(fsize)})
+        summary = f"[文件] {fname}" + (f" ({format_bytes(fsize)})" if fsize else "")
+    elif fav_type == 18:
+        # WeChat Note: join text snippets from dataitems
+        parts = [title] if title else []
+        for item in items:
+            t = _text(item, "datadesc") or _text(item, "datatitle")
+            if t:
+                parts.append(t)
+        note_body = "\n".join(parts).strip() or desc
+        extra["note_text"] = note_body
+        summary = note_body[:300]
+    elif fav_type == 14:
+        snippets = []
+        for item in items[:20]:
+            sn = _text(item, "datatitle") or _text(item, "datadesc")
+            if sn:
+                snippets.append(sn)
+        extra["item_count"] = len(items)
+        extra["snippets"] = snippets
+        summary = f"[聊天记录] {title or desc} ({len(items)}条)"
+    elif fav_type == 5:
+        first = items[0] if items else None
+        link_title = title or _text(first, "datatitle")
+        link_desc = desc or _text(first, "datadesc")
+        if not url:
+            url = _text(first, "link")
+        summary = f"[链接] {link_title}" + (f" ({url})" if url else "")
+        extra["description"] = link_desc
+    else:
+        first = items[0] if items else None
+        fallback_t = _text(first, "datatitle")
+        fallback_d = _text(first, "datadesc")
+        fmt = _text(first, "datafmt")
+        if fmt:
+            extra["format"] = fmt
+        if fav_type == 2:
+            summary = f"[图片] {title or fallback_t}".strip()
+        elif fav_type == 1:
+            summary = desc or title or fallback_d
+        else:
+            summary = title or desc or fallback_t or fallback_d or f"[{type_name}]"
+
+    return {
+        "local_id": local_id,
+        "type_code": fav_type,
+        "type": type_name,
+        "update_time": update_time,
+        "from_user": src_from,
+        "real_chat": src_chat,
+        "title": title,
+        "summary": summary.strip(),
+        "url": url,
+        "tags": tags or [],
+        "extra": extra,
+    }
