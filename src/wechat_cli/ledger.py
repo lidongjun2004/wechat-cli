@@ -23,9 +23,12 @@ from .config import AppConfig
 from .db import WeChatStore, decompress_content, open_readonly_db
 from .parsers import extract_amount, parse_biz_record, parse_pay_record
 from .queries import WECHAT_PAY_USERNAME, QueryError, format_timestamp, parse_time_bound
+from .sms_bank import DEFAULT_MAC_SMS_DB, read_bank_sms_entries
 
 DEFAULT_LEDGER_RULES_PATH = Path("~/.config/wechat-cli/ledger_rules.json")
 DEDUP_WINDOW_SECONDS = 180
+SELF_TRANSFER_PAIR_WINDOW_SECONDS = 1800  # 30 minutes for cross-card same-amount self-transfer pairing
+REFUND_LOOKBACK_SECONDS = 30 * 86400  # 30 days lookback to pair refunds with original expenses
 
 # Built-in taxonomy (clear, exhaustive, human-readable)
 EXPENSE_CATEGORIES: tuple[str, ...] = (
@@ -731,6 +734,8 @@ class LedgerRules:
     exists: bool = False
     mode_ok: bool = True
     mode_octal: str | None = None
+    include_sms: bool | None = None
+    sms_db_path: Path | None = None
     self_names: tuple[str, ...] = ()
     self_cards: tuple[str, ...] = ()
     transfer_keywords: tuple[str, ...] = ()
@@ -806,11 +811,18 @@ def load_ledger_rules(rules_path: Path | None = None) -> LedgerRules:
                 if cleaned:
                     income_kw[str(cat).strip()] = cleaned
 
+    inc_sms_raw = raw.get("include_sms")
+    include_sms = inc_sms_raw if isinstance(inc_sms_raw, bool) else None
+    sms_db_raw = raw.get("sms_db_path")
+    sms_db_path = Path(str(sms_db_raw)).expanduser() if isinstance(sms_db_raw, str) and sms_db_raw.strip() else None
+
     return LedgerRules(
         path=path,
         exists=True,
         mode_ok=mode_ok,
         mode_octal=mode_octal,
+        include_sms=include_sms,
+        sms_db_path=sms_db_path,
         self_names=_str_tuple("self_names"),
         self_cards=_str_tuple("self_cards"),
         transfer_keywords=_str_tuple("transfer_keywords"),
@@ -828,6 +840,7 @@ def init_ledger_rules(rules_path: Path | None = None, overwrite: bool = False) -
         raise FileExistsError(f"Ledger rules file already exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     template = {
+        "include_sms": True,
         "self_names": [],
         "self_cards": [],
         "transfer_keywords": [],
@@ -1374,9 +1387,9 @@ def classify_ledger_entry(
             if kw.lower() in hay_lower:
                 return "expense", cat, f"builtin:expense:{kw}"
 
-    # 7. Unclassified bank quick-pay / Alipay / Apple Pay alerts (from bank_biz without granular merchant)
+    # 7. Unclassified bank/SMS quick-pay / Alipay / Apple Pay alerts (without granular merchant)
     channel = str(entry.get("channel") or "")
-    if entry.get("source") == "bank_biz" and (
+    if entry.get("source") in ("bank_biz", "mac_sms") and (
         channel in ("alipay", "apple_pay")
         or any(w in haystack for w in ("支付宝", "快捷支付", "网联", "财付通", "银联消费", "POS消费"))
     ):
@@ -1388,30 +1401,29 @@ def classify_ledger_entry(
 def _flows_compatible_for_dedup(flow_a: str, flow_b: str) -> bool:
     if flow_a == flow_b:
         return True
-    # A WeChat Pay refund often arrives as an "income" (credit) alert on the bank card
+    # A WeChat Pay refund often arrives as an "income" (credit) alert on the bank card/SMS
     if {flow_a, flow_b} == {"refund", "income"}:
         return True
     # A self-transfer (e.g. WeChat balance withdrawal/top-up) may appear as income/expense on bank side
     return "transfer" in (flow_a, flow_b)
 
 
-def _can_merge_pay_and_biz(
+def _can_merge_pay_and_bank(
     pay_item: dict[str, Any],
-    biz_item: dict[str, Any],
+    bank_item: dict[str, Any],
     window_sec: int = DEDUP_WINDOW_SECONDS,
 ) -> int | None:
-    """Return time delta in seconds if a WeChat Pay and Bank Biz record represent the same tx, else None."""
-    if pay_item["amount_cents"] != biz_item["amount_cents"]:
+    """Return time delta in seconds if a WeChat Pay and Bank alert (biz/sms) represent the same tx."""
+    if pay_item["amount_cents"] != bank_item["amount_cents"]:
         return None
-    if pay_item["currency"] != biz_item["currency"]:
+    if pay_item["currency"] != bank_item["currency"]:
         return None
-    if not _flows_compatible_for_dedup(pay_item["flow_type"], biz_item["flow_type"]):
+    if not _flows_compatible_for_dedup(pay_item["flow_type"], bank_item["flow_type"]):
         return None
 
-    # Check both transaction timestamp and message arrival timestamp (bank SMS/alert may lag slightly)
     deltas = [
-        abs(pay_item["timestamp"] - biz_item["timestamp"]),
-        abs(pay_item["timestamp"] - biz_item["msg_timestamp"]),
+        abs(pay_item["timestamp"] - bank_item["timestamp"]),
+        abs(pay_item["timestamp"] - bank_item["msg_timestamp"]),
     ]
     best_delta = min(deltas)
     if best_delta > window_sec:
@@ -1419,83 +1431,434 @@ def _can_merge_pay_and_biz(
 
     # Card last4 consistency check
     p_card = pay_item.get("card_last4") or ""
-    b_card = biz_item.get("card_last4") or ""
+    b_card = bank_item.get("card_last4") or ""
     if p_card and b_card and p_card != b_card:
         return None
 
-    # Guard against merging an unrelated Alipay / Apple Pay charge with a WeChat Balance payment
-    if pay_item["channel"] == "wechat_balance" and biz_item["channel"] in ("alipay", "apple_pay"):
+    # Guard against merging an unrelated Alipay / Apple Pay charge with a WeChat Pay transaction
+    if bank_item["channel"] in ("alipay", "apple_pay") and pay_item["flow_type"] == "expense":
         return None
+    # Pure WeChat balance spending does not hit a bank card
     if pay_item["channel"] == "wechat_balance" and pay_item["flow_type"] == "expense":
-        # Pure WeChat balance spending does NOT hit a bank card
-        return None
-    if biz_item["channel"] in ("alipay", "apple_pay") and pay_item["flow_type"] == "expense":
         return None
 
     return best_delta
 
 
+def _can_merge_bank_biz_and_sms(
+    biz_item: dict[str, Any],
+    sms_item: dict[str, Any],
+    window_sec: int = DEDUP_WINDOW_SECONDS,
+) -> int | None:
+    """Return time delta if a bank_biz alert and mac_sms alert describe the exact same bank event."""
+    if biz_item["amount_cents"] != sms_item["amount_cents"]:
+        return None
+    if biz_item["currency"] != sms_item["currency"]:
+        return None
+    if not _flows_compatible_for_dedup(biz_item["flow_type"], sms_item["flow_type"]):
+        return None
+
+    b_card = biz_item.get("card_last4") or ""
+    s_card = sms_item.get("card_last4") or ""
+    if b_card and s_card and b_card != s_card:
+        return None
+
+    b_bank = biz_item.get("bank_name") or ""
+    s_bank = sms_item.get("bank_name") or ""
+    if b_bank and s_bank and b_bank != s_bank:
+        return None
+
+    deltas = [
+        abs(biz_item["timestamp"] - sms_item["timestamp"]),
+        abs(biz_item["msg_timestamp"] - sms_item["msg_timestamp"]),
+    ]
+    best_delta = min(deltas)
+    return best_delta if best_delta <= window_sec else None
+
+
 def deduplicate_and_merge(
     pay_entries: list[dict[str, Any]],
     biz_entries: list[dict[str, Any]],
+    sms_entries: list[dict[str, Any]] | None = None,
     window_sec: int = DEDUP_WINDOW_SECONDS,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Cross-source deduplicate WeChat Pay and Bank Biz entries (1-to-1 closest-time match)."""
+    """Three-source cross-source deduplication across wechat_pay, bank_biz, and mac_sms.
+
+    Priority order:
+      1. Keep WeChat Pay's exact merchant/category while enriching with bank card last4 and balance.
+      2. Deduplicate identical bank events appearing in both bank_biz and mac_sms.
+      3. Never merge different bank cards (protected by card_last4/bank_name equality).
+    """
+    sms_list = list(sms_entries or [])
     used_biz: set[int] = set()
+    used_sms: set[int] = set()
     merged_list: list[dict[str, Any]] = []
     merged_count = 0
 
+    def _enrich_from_bank(target: dict[str, Any], bank_rec: dict[str, Any], delta: int) -> None:
+        if bank_rec["source"] not in target["merged_sources"]:
+            target["merged_sources"].append(bank_rec["source"])
+        target["source_ids"].append(bank_rec["source_id"])
+        if not target.get("bank_name") and bank_rec.get("bank_name"):
+            target["bank_name"] = bank_rec["bank_name"]
+        if not target.get("card_last4") and bank_rec.get("card_last4"):
+            target["card_last4"] = bank_rec["card_last4"]
+        if bank_rec.get("balance_after") is not None and target.get("balance_after") is None:
+            target["balance_after"] = bank_rec["balance_after"]
+        if bank_rec["flow_type"] == "transfer" and target["flow_type"] != "transfer":
+            target["flow_type"] = "transfer"
+            target["category"] = bank_rec["category"]
+            target["classification_reason"] = bank_rec["classification_reason"]
+        prev_d = target.get("dedup_delta_seconds")
+        if prev_d is None or delta < prev_d:
+            target["dedup_delta_seconds"] = delta
+
+    # Step 1: Match each WeChat Pay entry against bank_biz and/or mac_sms
     for p in pay_entries:
-        best_idx: int | None = None
-        best_delta: int | None = None
+        combined = dict(p)
+        combined["merged_sources"] = ["wechat_pay"]
+        combined["source_ids"] = [p["source_id"]]
+
+        # Match best bank_biz
+        best_biz_idx: int | None = None
+        best_biz_delta: int | None = None
         for idx, b in enumerate(biz_entries):
             if idx in used_biz:
                 continue
-            delta = _can_merge_pay_and_biz(p, b, window_sec=window_sec)
-            if delta is not None and (best_delta is None or delta < best_delta):
-                best_delta = delta
-                best_idx = idx
+            delta = _can_merge_pay_and_bank(p, b, window_sec=window_sec)
+            if delta is not None and (best_biz_delta is None or delta < best_biz_delta):
+                best_biz_delta = delta
+                best_biz_idx = idx
 
-        if best_idx is not None:
-            b = biz_entries[best_idx]
-            used_biz.add(best_idx)
+        if best_biz_idx is not None and best_biz_delta is not None:
+            used_biz.add(best_biz_idx)
             merged_count += 1
-            combined = dict(p)
-            combined["merged_sources"] = ["wechat_pay", "bank_biz"]
-            combined["source_ids"] = [p["source_id"], b["source_id"]]
-            if not combined.get("bank_name") and b.get("bank_name"):
-                combined["bank_name"] = b["bank_name"]
-            if not combined.get("card_last4") and b.get("card_last4"):
-                combined["card_last4"] = b["card_last4"]
-            if b.get("balance_after") is not None:
-                combined["balance_after"] = b["balance_after"]
-            if b["flow_type"] == "transfer" and combined["flow_type"] != "transfer":
-                combined["flow_type"] = "transfer"
-                combined["category"] = b["category"]
-                combined["classification_reason"] = b["classification_reason"]
-            combined["dedup_delta_seconds"] = best_delta
-            merged_list.append(combined)
-        else:
-            single = dict(p)
-            single["merged_sources"] = ["wechat_pay"]
-            single["source_ids"] = [p["source_id"]]
-            merged_list.append(single)
+            _enrich_from_bank(combined, biz_entries[best_biz_idx], best_biz_delta)
 
+        # Match best mac_sms
+        best_sms_idx: int | None = None
+        best_sms_delta: int | None = None
+        for idx, s in enumerate(sms_list):
+            if idx in used_sms:
+                continue
+            delta = _can_merge_pay_and_bank(p, s, window_sec=window_sec)
+            if delta is not None and (best_sms_delta is None or delta < best_sms_delta):
+                best_sms_delta = delta
+                best_sms_idx = idx
+
+        if best_sms_idx is not None and best_sms_delta is not None:
+            used_sms.add(best_sms_idx)
+            merged_count += 1
+            _enrich_from_bank(combined, sms_list[best_sms_idx], best_sms_delta)
+
+        merged_list.append(combined)
+
+    # Step 2: Deduplicate remaining bank_biz entries against remaining mac_sms entries
     for idx, b in enumerate(biz_entries):
         if idx in used_biz:
             continue
-        single = dict(b)
-        single["merged_sources"] = ["bank_biz"]
-        single["source_ids"] = [b["source_id"]]
+        combined = dict(b)
+        combined["merged_sources"] = ["bank_biz"]
+        combined["source_ids"] = [b["source_id"]]
+
+        best_sms_idx = None
+        best_sms_delta = None
+        for s_idx, s in enumerate(sms_list):
+            if s_idx in used_sms:
+                continue
+            delta = _can_merge_bank_biz_and_sms(b, s, window_sec=window_sec)
+            if delta is not None and (best_sms_delta is None or delta < best_sms_delta):
+                best_sms_delta = delta
+                best_sms_idx = s_idx
+
+        if best_sms_idx is not None and best_sms_delta is not None:
+            used_sms.add(best_sms_idx)
+            merged_count += 1
+            _enrich_from_bank(combined, sms_list[best_sms_idx], best_sms_delta)
+
+        merged_list.append(combined)
+
+    # Step 3: Remaining standalone mac_sms entries
+    for s_idx, s in enumerate(sms_list):
+        if s_idx in used_sms:
+            continue
+        single = dict(s)
+        single["merged_sources"] = ["mac_sms"]
+        single["source_ids"] = [s["source_id"]]
         merged_list.append(single)
 
     merged_list.sort(key=lambda item: (item["timestamp"], item["source_id"]), reverse=True)
     return merged_list, merged_count
 
 
+def _account_identity(entry: dict[str, Any]) -> str:
+    """Return distinct account identity (e.g. '招商银行:1122', '工商银行:3344', 'wechat_balance')."""
+    bank = str(entry.get("bank_name") or "")
+    last4 = str(entry.get("card_last4") or "")
+    if bank or last4:
+        return f"{bank}:{last4}"
+    return str(entry.get("channel") or entry.get("source") or "")
+
+
+def _looks_like_external_consumption(entry: dict[str, Any]) -> bool:
+    """Return True if an expense is clearly a regular merchant purchase (not a card transfer)."""
+    if entry.get("source") == "wechat_pay":
+        title = str(entry.get("title") or "")
+        # WeChat Pay vouchers to named external merchants are consumption, not bank-to-bank self-transfers
+        if title in ("微信支付凭证", "扣费凭证", "续费凭证", "就医支付凭证", "亲属卡扣款凭证"):
+            return True
+    return entry.get("channel") in ("alipay", "apple_pay")
+
+
+def _looks_like_transfer_or_bank_move(entry: dict[str, Any]) -> bool:
+    """Return True if a bank/SMS entry could be a cross-card self-transfer or credit card repayment."""
+    if entry.get("source") not in ("bank_biz", "mac_sms"):
+        return False
+    if _looks_like_external_consumption(entry):
+        return False
+    blob = f"{entry.get('title', '')} {entry.get('merchant', '')} {entry.get('description', '')}"
+    if (
+        any(w in blob for w in ("工资", "代发", "结息", "分红", "退款", "退货", "消费", "快捷支付", "POS", "银联消费", "刷卡"))
+        and "还款" not in blob
+    ):
+        return False
+    return any(w in blob for w in ("转账", "转出", "转入", "汇出", "汇入", "网银", "跨行", "行内", "还款", "入账", "支出", "支取", "存入", "动账"))
+
+
+def pair_cross_card_self_transfers(
+    entries: list[dict[str, Any]],
+    window_sec: int = SELF_TRANSFER_PAIR_WINDOW_SECONDS,
+) -> list[dict[str, Any]]:
+    """Pair same-amount opposite-direction movements across two different own cards/accounts.
+
+    Catches Card A transfer-out X + Card B transfer-in X within ±30 min (or debit card
+    repayment out + credit card repayment in), reclassifying BOTH legs as ``transfer``
+    so self-in/self-out never pollutes real income or expense.
+    """
+    paired_indices: set[int] = set()
+    transfer_pairs: list[dict[str, Any]] = []
+
+    out_candidates = [
+        idx
+        for idx, e in enumerate(entries)
+        if e["flow_type"] in ("expense", "transfer") and _looks_like_transfer_or_bank_move(e)
+    ]
+    in_candidates = [
+        idx
+        for idx, e in enumerate(entries)
+        if e["flow_type"] in ("income", "transfer") and _looks_like_transfer_or_bank_move(e)
+    ]
+
+    for o_idx in out_candidates:
+        if o_idx in paired_indices:
+            continue
+        out_e = entries[o_idx]
+        out_acct = _account_identity(out_e)
+
+        best_i_idx: int | None = None
+        best_delta: int | None = None
+        for i_idx in in_candidates:
+            if i_idx == o_idx or i_idx in paired_indices:
+                continue
+            in_e = entries[i_idx]
+            if out_e["amount_cents"] != in_e["amount_cents"]:
+                continue
+            if out_e["currency"] != in_e["currency"]:
+                continue
+            # Must be two DISTINCT accounts/cards (e.g., CMB *1122 -> ICBC *3344, or CMB *1122 -> CMB *5566)
+            in_acct = _account_identity(in_e)
+            if not out_acct or not in_acct or out_acct == in_acct:
+                continue
+            delta = abs(out_e["timestamp"] - in_e["timestamp"])
+            if delta > window_sec:
+                continue
+            # At least one side must be unclassified income/expense or already transfer
+            if out_e["flow_type"] == "transfer" and in_e["flow_type"] == "transfer":
+                # Still link them as a pair for audit visibility
+                pass
+            if best_delta is None or delta < best_delta:
+                best_delta = delta
+                best_i_idx = i_idx
+
+        if best_i_idx is not None and best_delta is not None:
+            in_e = entries[best_i_idx]
+            paired_indices.add(o_idx)
+            paired_indices.add(best_i_idx)
+
+            is_cc = "信用卡" in f"{out_e.get('bank_name', '')} {in_e.get('bank_name', '')} {out_e.get('description', '')} {in_e.get('description', '')}"
+            t_cat = "信用卡还款" if is_cc else "本人账户互转"
+            reason = "auto_pair:credit_card_repayment" if is_cc else "auto_pair:cross_card_self_transfer"
+            pair_id = f"tp:{out_e['source_id']}->{in_e['source_id']}"
+
+            for leg, role in ((out_e, "out"), (in_e, "in")):
+                leg["flow_type"] = "transfer"
+                leg["category"] = t_cat
+                leg["classification_reason"] = reason
+                leg["transfer_pair_id"] = pair_id
+                leg["transfer_leg"] = role
+
+            transfer_pairs.append(
+                {
+                    "pair_id": pair_id,
+                    "category": t_cat,
+                    "amount": out_e["amount"],
+                    "currency": out_e["currency"],
+                    "from_account": out_acct,
+                    "to_account": _account_identity(in_e),
+                    "out_time": format_timestamp(out_e["timestamp"]),
+                    "in_time": format_timestamp(in_e["timestamp"]),
+                    "delta_seconds": best_delta,
+                }
+            )
+
+    return transfer_pairs
+
+
+def _normalize_merchant_key(name: str) -> str:
+    cleaned = re.sub(r"[\s()（）\-_·•,，.。/]+", "", (name or "").lower())
+    return cleaned
+
+
+def _merchants_similar(m1: str, m2: str) -> bool:
+    k1 = _normalize_merchant_key(m1)
+    k2 = _normalize_merchant_key(m2)
+    if not k1 or not k2:
+        return False
+    if k1 == k2:
+        return True
+    return len(k1) >= 2 and len(k2) >= 2 and (k1 in k2 or k2 in k1)
+
+
+def pair_refunds_to_expenses(
+    entries: list[dict[str, Any]],
+    lookback_sec: int = REFUND_LOOKBACK_SECONDS,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Pair refunds with their original expenses within a 30-day lookback window.
+
+    Mutates each expense entry in place with:
+      - ``refunded_amount`` / ``refunded_cents``
+      - ``effective_amount`` / ``effective_cents`` (= original - refunded)
+      - ``refund_status``: ``"none"``, ``"partial_refund"``, or ``"full_refund"``
+      - ``paired_refund_ids``
+
+    Mutates each refund entry in place with ``paired_expense_id`` (or ``None`` if unmatched).
+    Returns ``(refunded_pairs, unmatched_refunds)``.
+    """
+    for e in entries:
+        if e["flow_type"] == "expense":
+            e["refunded_cents"] = 0
+            e["refunded_amount"] = 0.0
+            e["effective_cents"] = e["amount_cents"]
+            e["effective_amount"] = e["amount"]
+            e["refund_status"] = "none"
+            e["paired_refund_ids"] = []
+        elif e["flow_type"] == "refund":
+            e["paired_expense_id"] = None
+
+    # Process refunds oldest-first so multi-part refunds match deterministically
+    refund_indices = sorted(
+        (idx for idx, e in enumerate(entries) if e["flow_type"] == "refund"),
+        key=lambda i: (entries[i]["timestamp"], entries[i]["source_id"]),
+    )
+
+    refunded_pairs: list[dict[str, Any]] = []
+    unmatched_refunds: list[dict[str, Any]] = []
+
+    for r_idx in refund_indices:
+        ref = entries[r_idx]
+        ref_cents = ref["amount_cents"]
+        ref_ts = ref["timestamp"]
+
+        best_e_idx: int | None = None
+        best_score: tuple[int, int, int] | None = None  # lower is better: (tier, amt_diff, time_delta)
+
+        for e_idx, exp in enumerate(entries):
+            if exp["flow_type"] != "expense":
+                continue
+            if exp["currency"] != ref["currency"]:
+                continue
+            remaining = exp["effective_cents"]
+            if remaining < ref_cents:
+                continue
+            # Original purchase must happen before (or within 60s clock skew of) refund, and within 30 days
+            delta = ref_ts - exp["timestamp"]
+            if delta < -60 or delta > lookback_sec:
+                continue
+
+            same_merchant = _merchants_similar(exp["merchant"], ref["merchant"])
+            same_card = bool(
+                exp.get("card_last4") and ref.get("card_last4") and exp["card_last4"] == ref["card_last4"]
+            )
+            exact_amt = remaining == ref_cents
+
+            # Tier 0: same merchant + exact full amount
+            # Tier 1: same merchant + partial refund (remaining > ref_cents)
+            # Tier 2: bank/SMS refund without granular merchant, but same card/channel + exact amount within 14d
+            if same_merchant and exact_amt:
+                tier = 0
+            elif same_merchant:
+                tier = 1
+            elif (
+                exact_amt
+                and delta <= 14 * 86400
+                and (same_card or exp["channel"] == ref["channel"])
+                and (ref["source"] in ("bank_biz", "mac_sms") or exp["source"] in ("bank_biz", "mac_sms"))
+            ):
+                tier = 2
+            else:
+                continue
+
+            score = (tier, remaining - ref_cents, abs(delta))
+            if best_score is None or score < best_score:
+                best_score = score
+                best_e_idx = e_idx
+
+        if best_e_idx is not None:
+            exp = entries[best_e_idx]
+            exp["refunded_cents"] += ref_cents
+            exp["refunded_amount"] = round(exp["refunded_cents"] / 100.0, 2)
+            exp["effective_cents"] = max(0, exp["amount_cents"] - exp["refunded_cents"])
+            exp["effective_amount"] = round(exp["effective_cents"] / 100.0, 2)
+            exp["refund_status"] = "full_refund" if exp["effective_cents"] == 0 else "partial_refund"
+            exp["paired_refund_ids"].append(ref["source_id"])
+            ref["paired_expense_id"] = exp["source_id"]
+
+            refunded_pairs.append(
+                {
+                    "expense_id": exp["source_id"],
+                    "refund_id": ref["source_id"],
+                    "merchant": exp["merchant"],
+                    "category": exp["category"],
+                    "original_amount": exp["amount"],
+                    "refund_amount": ref["amount"],
+                    "effective_amount": exp["effective_amount"],
+                    "refund_status": exp["refund_status"],
+                    "currency": exp["currency"],
+                    "expense_time": format_timestamp(exp["timestamp"]),
+                    "refund_time": format_timestamp(ref["timestamp"]),
+                }
+            )
+        else:
+            unmatched_refunds.append(
+                {
+                    "refund_id": ref["source_id"],
+                    "merchant": ref["merchant"],
+                    "amount": ref["amount"],
+                    "currency": ref["currency"],
+                    "time": format_timestamp(ref["timestamp"]),
+                    "timestamp": ref["timestamp"],
+                }
+            )
+
+    return refunded_pairs, unmatched_refunds
+
+
 def _finalize_entry(raw: dict[str, Any]) -> dict[str, Any]:
     channel = str(raw.get("channel") or "other")
-    return {
+    is_expense = raw["flow_type"] == "expense"
+    eff_amt = raw.get("effective_amount", raw["amount"]) if is_expense else raw["amount"]
+    eff_cents = raw.get("effective_cents", raw["amount_cents"]) if is_expense else raw["amount_cents"]
+    entry: dict[str, Any] = {
         "id": raw["source_ids"][0] if raw.get("source_ids") else raw["source_id"],
         "timestamp": int(raw["timestamp"]),
         "time": format_timestamp(raw["timestamp"]),
@@ -1504,6 +1867,10 @@ def _finalize_entry(raw: dict[str, Any]) -> dict[str, Any]:
         "classification_reason": raw["classification_reason"],
         "amount": round(float(raw["amount"]), 2),
         "amount_cents": int(raw["amount_cents"]),
+        "effective_amount": round(float(eff_amt), 2),
+        "effective_cents": int(eff_cents),
+        "refunded_amount": round(float(raw.get("refunded_amount", 0.0)), 2) if is_expense else 0.0,
+        "refund_status": str(raw.get("refund_status", "none")) if is_expense else "none",
         "currency": raw["currency"],
         "merchant": raw["merchant"],
         "description": raw["description"],
@@ -1516,6 +1883,14 @@ def _finalize_entry(raw: dict[str, Any]) -> dict[str, Any]:
         "merged_sources": raw.get("merged_sources") or [raw["source"]],
         "source_ids": raw.get("source_ids") or [raw["source_id"]],
     }
+    if raw.get("paired_refund_ids"):
+        entry["paired_refund_ids"] = list(raw["paired_refund_ids"])
+    if raw.get("paired_expense_id"):
+        entry["paired_expense_id"] = raw["paired_expense_id"]
+    if raw.get("transfer_pair_id"):
+        entry["transfer_pair_id"] = raw["transfer_pair_id"]
+        entry["transfer_leg"] = raw.get("transfer_leg", "")
+    return entry
 
 
 def collect_ledger_entries(
@@ -1524,18 +1899,46 @@ def collect_ledger_entries(
     since_ts: int | None = None,
     until_ts: int | None = None,
     rules: LedgerRules | None = None,
+    include_sms: bool | None = None,
+    sms_db_path: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Load, classify, and cross-source deduplicate all ledger entries within a time range."""
+    """Load, classify, 3-source deduplicate, pair cross-card self-transfers, and pair refunds."""
     active_rules = rules or load_ledger_rules()
 
-    # Expand query fetch window slightly so cross-source dedup works cleanly near range boundaries
-    fetch_since = (since_ts - DEDUP_WINDOW_SECONDS) if since_ts is not None else None
-    fetch_until = (until_ts + DEDUP_WINDOW_SECONDS) if until_ts is not None else None
+    # Expand lookback for refund pairing (30 days before since_ts) and small post-boundary buffer
+    fetch_since = (
+        (since_ts - REFUND_LOOKBACK_SECONDS) if since_ts is not None else None
+    )
+    fetch_until = (
+        (until_ts + max(DEDUP_WINDOW_SECONDS, SELF_TRANSFER_PAIR_WINDOW_SECONDS))
+        if until_ts is not None
+        else None
+    )
 
     pay_entries: list[dict[str, Any]] = []
     biz_entries: list[dict[str, Any]] = []
+    sms_entries: list[dict[str, Any]] = []
     bank_accounts_seen: set[str] = set()
     latest_card_balances: dict[str, dict[str, Any]] = {}
+
+    def _record_balance(norm: dict[str, Any]) -> None:
+        if norm.get("balance_after") is None:
+            return
+        # Only track balances within or before requested until_ts
+        if until_ts is not None and norm["timestamp"] > until_ts:
+            return
+        card_key = f"{norm['bank_name']}:{norm['card_last4'] or 'unknown'}"
+        prev_snap = latest_card_balances.get(card_key)
+        if prev_snap is None or norm["timestamp"] > prev_snap["timestamp"]:
+            latest_card_balances[card_key] = {
+                "bank_name": norm["bank_name"],
+                "card_last4": norm["card_last4"],
+                "balance": norm["balance_after"],
+                "currency": norm["currency"],
+                "timestamp": norm["timestamp"],
+                "time": format_timestamp(norm["timestamp"]),
+                "source": norm["source"],
+            }
 
     # 1. Source A: WeChat Pay (gh_3dfda90e39d6)
     for shard_path, table_name in store.find_chat_shards(WECHAT_PAY_USERNAME, include_biz=True):
@@ -1608,42 +2011,88 @@ def collect_ledger_entries(
                         continue
                     norm["flow_type"], norm["category"], norm["classification_reason"] = classified
                     biz_entries.append(norm)
+                    _record_balance(norm)
 
-                    # Track latest visible balance snapshot per (bank_name, card_last4)
-                    if norm.get("balance_after") is not None:
-                        card_key = f"{norm['bank_name']}:{norm['card_last4'] or 'unknown'}"
-                        prev_snap = latest_card_balances.get(card_key)
-                        if prev_snap is None or norm["timestamp"] > prev_snap["timestamp"]:
-                            latest_card_balances[card_key] = {
-                                "bank_name": norm["bank_name"],
-                                "card_last4": norm["card_last4"],
-                                "balance": norm["balance_after"],
-                                "currency": norm["currency"],
-                                "timestamp": norm["timestamp"],
-                                "time": format_timestamp(norm["timestamp"]),
-                            }
+    # 3. Source C: macOS Messages bank SMS alerts (~/Library/Messages/chat.db) — auto-detect, graceful degrade
+    sms_enabled = (
+        include_sms
+        if include_sms is not None
+        else (active_rules.include_sms if active_rules.include_sms is not None else True)
+    )
+    resolved_sms_db = sms_db_path or active_rules.sms_db_path or DEFAULT_MAC_SMS_DB
+    sms_status: dict[str, Any]
+    if sms_enabled:
+        raw_sms, sms_status = read_bank_sms_entries(
+            sms_db_path=resolved_sms_db,
+            since_ts=fetch_since,
+            until_ts=fetch_until,
+        )
+        for norm in raw_sms:
+            classified = classify_ledger_entry(norm, active_rules)
+            if classified is None:
+                continue
+            norm["flow_type"], norm["category"], norm["classification_reason"] = classified
+            sms_entries.append(norm)
+            if norm.get("bank_name"):
+                bank_accounts_seen.add(f"{norm['bank_name']}(SMS)")
+            _record_balance(norm)
+    else:
+        sms_status = {"status": "disabled", "readable": False, "path": str(resolved_sms_db.expanduser())}
 
-    merged_raw, dedup_count = deduplicate_and_merge(pay_entries, biz_entries)
+    # 4. Three-source deduplication (wechat_pay + bank_biz + mac_sms)
+    merged_raw, dedup_count = deduplicate_and_merge(pay_entries, biz_entries, sms_entries)
 
-    # Apply exact [since_ts, until_ts] range after deduplication
-    final_entries: list[dict[str, Any]] = []
-    for item in merged_raw:
-        ts = int(item["timestamp"])
+    # 5. Cross-card same-amount self-transfer bidirectional pairing (±30 min)
+    all_transfer_pairs = pair_cross_card_self_transfers(merged_raw)
+
+    # 6. Refund-to-expense category-level pairing (30-day lookback)
+    all_refunded_pairs, all_unmatched_refunds = pair_refunds_to_expenses(merged_raw)
+
+    # 7. Filter entries & pair audit lists down to the exact requested [since_ts, until_ts] period
+    def _in_range(ts: int) -> bool:
         if since_ts is not None and ts < since_ts:
+            return False
+        return not (until_ts is not None and ts > until_ts)
+
+    final_entries: list[dict[str, Any]] = []
+    in_range_ids: set[str] = set()
+    for item in merged_raw:
+        if not _in_range(int(item["timestamp"])):
             continue
-        if until_ts is not None and ts > until_ts:
-            continue
-        final_entries.append(_finalize_entry(item))
+        fin = _finalize_entry(item)
+        final_entries.append(fin)
+        in_range_ids.add(item["source_id"])
+
+    period_refunded_pairs = [
+        p for p in all_refunded_pairs if p["expense_id"] in in_range_ids or p["refund_id"] in in_range_ids
+    ]
+    period_unmatched_refunds = [
+        u for u in all_unmatched_refunds if _in_range(int(u["timestamp"]))
+    ]
+    period_transfer_pairs = [
+        tp for tp in all_transfer_pairs
+        if any(e.get("transfer_pair_id") == tp["pair_id"] for e in final_entries)
+    ]
+
+    # Count in-range raw records per source for transparent reporting
+    pay_in_range = sum(1 for e in pay_entries if _in_range(int(e["timestamp"])))
+    biz_in_range = sum(1 for e in biz_entries if _in_range(int(e["timestamp"])))
+    sms_in_range = sum(1 for e in sms_entries if _in_range(int(e["timestamp"])))
 
     meta = {
-        "pay_raw_count": len(pay_entries),
-        "bank_biz_raw_count": len(biz_entries),
+        "pay_raw_count": pay_in_range,
+        "bank_biz_raw_count": biz_in_range,
+        "mac_sms_raw_count": sms_in_range,
+        "mac_sms_status": sms_status,
         "dedup_merged_count": dedup_count,
         "bank_accounts_detected": sorted(bank_accounts_seen),
         "card_balances": sorted(
             latest_card_balances.values(),
             key=lambda x: (x["bank_name"], x["card_last4"]),
         ),
+        "refunded_pairs": period_refunded_pairs,
+        "unmatched_refunds": period_unmatched_refunds,
+        "transfer_pairs": period_transfer_pairs,
         "rules_loaded": active_rules.exists,
         "rules_warnings": list(active_rules.warnings),
     }
@@ -1656,18 +2105,39 @@ def query_ledger_summary(
     since: str | None = None,
     until: str | None = None,
     rules_path: Path | None = None,
+    include_sms: bool | None = None,
+    sms_db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Generate a structured financial summary separating expense, income, refund, and transfer."""
+    """Generate a structured financial summary with category-level refund netting and transfer isolation."""
     since_ts, until_ts, period_label = resolve_ledger_time_range(since, until)
     rules = load_ledger_rules(rules_path)
-    entries, meta = collect_ledger_entries(store, config, since_ts=since_ts, until_ts=until_ts, rules=rules)
+    entries, meta = collect_ledger_entries(
+        store,
+        config,
+        since_ts=since_ts,
+        until_ts=until_ts,
+        rules=rules,
+        include_sms=include_sms,
+        sms_db_path=sms_db_path,
+    )
 
     gross_expense = 0.0
+    effective_expense_total = 0.0
+    paired_refund_offset = 0.0
+    unmatched_refund_total = 0.0
     refund_total = 0.0
     income_total = 0.0
     transfer_total = 0.0
 
-    counts = {"expense": 0, "income": 0, "transfer": 0, "refund": 0}
+    counts = {
+        "expense": 0,
+        "effective_expense": 0,
+        "full_refunded_expense": 0,
+        "partial_refunded_expense": 0,
+        "income": 0,
+        "transfer": 0,
+        "refund": 0,
+    }
     expense_by_cat: dict[str, dict[str, Any]] = {}
     income_by_cat: dict[str, dict[str, Any]] = {}
     transfer_by_cat: dict[str, dict[str, Any]] = {}
@@ -1678,29 +2148,52 @@ def query_ledger_summary(
         ft = e["flow_type"]
         amt = float(e["amount"])
         cur = e["currency"]
-        counts[ft] = counts.get(ft, 0) + 1
 
         cur_bucket = by_currency.setdefault(
-            cur, {"gross_expense": 0.0, "refund": 0.0, "income": 0.0, "transfer": 0.0}
+            cur, {"gross_expense": 0.0, "effective_expense": 0.0, "refund": 0.0, "income": 0.0, "transfer": 0.0}
         )
         if ft == "expense":
+            counts["expense"] += 1
+            eff = float(e["effective_amount"])
+            ref_amt = float(e["refunded_amount"])
+            r_status = e["refund_status"]
+            if r_status == "full_refund":
+                counts["full_refunded_expense"] += 1
+            elif r_status == "partial_refund":
+                counts["partial_refunded_expense"] += 1
+            if eff > 0:
+                counts["effective_expense"] += 1
+
             cur_bucket["gross_expense"] += amt
+            cur_bucket["effective_expense"] += eff
             if cur == "CNY":
                 gross_expense += amt
-                cb = expense_by_cat.setdefault(e["category"], {"category": e["category"], "amount": 0.0, "count": 0})
-                cb["amount"] += amt
-                cb["count"] += 1
-                chb = expense_by_channel.setdefault(
-                    e["channel"],
-                    {"channel": e["channel"], "label": e["channel_label"], "amount": 0.0, "count": 0},
-                )
-                chb["amount"] += amt
-                chb["count"] += 1
+                effective_expense_total += eff
+                paired_refund_offset += ref_amt
+                # Fully refunded ("bought then returned") items are completely excluded from category & channel totals
+                if eff > 0:
+                    cb = expense_by_cat.setdefault(
+                        e["category"],
+                        {"category": e["category"], "amount": 0.0, "gross_amount": 0.0, "count": 0},
+                    )
+                    cb["amount"] += eff
+                    cb["gross_amount"] += amt
+                    cb["count"] += 1
+                    chb = expense_by_channel.setdefault(
+                        e["channel"],
+                        {"channel": e["channel"], "label": e["channel_label"], "amount": 0.0, "count": 0},
+                    )
+                    chb["amount"] += eff
+                    chb["count"] += 1
         elif ft == "refund":
+            counts["refund"] += 1
             cur_bucket["refund"] += amt
             if cur == "CNY":
                 refund_total += amt
+                if not e.get("paired_expense_id"):
+                    unmatched_refund_total += amt
         elif ft == "income":
+            counts["income"] += 1
             cur_bucket["income"] += amt
             if cur == "CNY":
                 income_total += amt
@@ -1708,6 +2201,7 @@ def query_ledger_summary(
                 ib["amount"] += amt
                 ib["count"] += 1
         elif ft == "transfer":
+            counts["transfer"] += 1
             cur_bucket["transfer"] += amt
             if cur == "CNY":
                 transfer_total += amt
@@ -1715,7 +2209,8 @@ def query_ledger_summary(
                 tb["amount"] += amt
                 tb["count"] += 1
 
-    net_expense = round(gross_expense - refund_total, 2)
+    # Net expense = sum of post-refund effective expenses minus any cross-period unmatched refunds
+    net_expense = round(effective_expense_total - unmatched_refund_total, 2)
     net_cashflow = round(income_total - net_expense, 2)
 
     def _finalize_breakdown(bucket_map: dict[str, dict[str, Any]], total: float) -> list[dict[str, Any]]:
@@ -1723,14 +2218,15 @@ def query_ledger_summary(
         out: list[dict[str, Any]] = []
         for r in rows:
             pct = round((r["amount"] / total) * 100, 1) if total > 0 else 0.0
-            out.append(
-                {
-                    "category": r["category"],
-                    "amount": round(r["amount"], 2),
-                    "count": r["count"],
-                    "ratio_pct": pct,
-                }
-            )
+            row_out: dict[str, Any] = {
+                "category": r["category"],
+                "amount": round(r["amount"], 2),
+                "count": r["count"],
+                "ratio_pct": pct,
+            }
+            if "gross_amount" in r and round(r["gross_amount"], 2) != round(r["amount"], 2):
+                row_out["gross_amount"] = round(r["gross_amount"], 2)
+            out.append(row_out)
         return out
 
     channel_rows = sorted(expense_by_channel.values(), key=lambda x: (-x["amount"], x["channel"]))
@@ -1740,7 +2236,7 @@ def query_ledger_summary(
             "label": r["label"],
             "amount": round(r["amount"], 2),
             "count": r["count"],
-            "ratio_pct": round((r["amount"] / gross_expense) * 100, 1) if gross_expense > 0 else 0.0,
+            "ratio_pct": round((r["amount"] / effective_expense_total) * 100, 1) if effective_expense_total > 0 else 0.0,
         }
         for r in channel_rows
     ]
@@ -1755,6 +2251,8 @@ def query_ledger_summary(
         "totals": {
             "income": round(income_total, 2),
             "gross_expense": round(gross_expense, 2),
+            "paired_refund_offset": round(paired_refund_offset, 2),
+            "unmatched_refund": round(unmatched_refund_total, 2),
             "refund": round(refund_total, 2),
             "net_expense": net_expense,
             "net_cashflow": net_cashflow,
@@ -1764,10 +2262,13 @@ def query_ledger_summary(
             "total": len(entries),
             **counts,
         },
-        "expense_by_category": _finalize_breakdown(expense_by_cat, gross_expense),
+        "expense_by_category": _finalize_breakdown(expense_by_cat, effective_expense_total),
         "income_by_category": _finalize_breakdown(income_by_cat, income_total),
         "transfer_by_category": _finalize_breakdown(transfer_by_cat, transfer_total),
         "expense_by_channel": channels_out,
+        "refunded_pairs": meta["refunded_pairs"],
+        "unmatched_refunds": meta["unmatched_refunds"],
+        "transfer_pairs": meta["transfer_pairs"],
         "by_currency": {
             cur: {k: round(v, 2) for k, v in vals.items()}
             for cur, vals in sorted(by_currency.items())
@@ -1776,6 +2277,8 @@ def query_ledger_summary(
         "sources": {
             "pay_raw_count": meta["pay_raw_count"],
             "bank_biz_raw_count": meta["bank_biz_raw_count"],
+            "mac_sms_raw_count": meta["mac_sms_raw_count"],
+            "mac_sms_status": meta["mac_sms_status"],
             "dedup_merged_count": meta["dedup_merged_count"],
             "bank_accounts_detected": meta["bank_accounts_detected"],
             "rules_loaded": meta["rules_loaded"],
@@ -1792,6 +2295,8 @@ def export_ledger_csv(entries: list[dict[str, Any]], csv_path: Path) -> Path:
         "flow_type",
         "category",
         "amount",
+        "effective_amount",
+        "refund_status",
         "currency",
         "merchant",
         "description",
@@ -1813,6 +2318,8 @@ def export_ledger_csv(entries: list[dict[str, Any]], csv_path: Path) -> Path:
                     "flow_type": e["flow_type"],
                     "category": e["category"],
                     "amount": f"{e['amount']:.2f}",
+                    "effective_amount": f"{e['effective_amount']:.2f}",
+                    "refund_status": e["refund_status"],
                     "currency": e["currency"],
                     "merchant": e["merchant"],
                     "description": e["description"],
@@ -1836,22 +2343,41 @@ def query_ledger_list(
     flow_type: str | None = None,
     category: str | None = None,
     channel: str | None = None,
+    include_refunded: bool = False,
     limit: int = 100,
     csv_path: Path | None = None,
     rules_path: Path | None = None,
+    include_sms: bool | None = None,
+    sms_db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """List itemized ledger transactions with optional filtering and CSV export."""
+    """List itemized ledger transactions (hides fully refunded expenses by default unless --include-refunded)."""
     since_ts, until_ts, period_label = resolve_ledger_time_range(since, until)
     rules = load_ledger_rules(rules_path)
-    entries, meta = collect_ledger_entries(store, config, since_ts=since_ts, until_ts=until_ts, rules=rules)
+    entries, meta = collect_ledger_entries(
+        store,
+        config,
+        since_ts=since_ts,
+        until_ts=until_ts,
+        rules=rules,
+        include_sms=include_sms,
+        sms_db_path=sms_db_path,
+    )
 
     ft_filter = (flow_type or "").strip().lower()
     cat_filter = (category or "").strip().lower()
     ch_filter = (channel or "").strip().lower()
 
     filtered: list[dict[str, Any]] = []
+    hidden_full_refunded = 0
     for e in entries:
         if ft_filter and ft_filter != "all" and e["flow_type"] != ft_filter:
+            continue
+        if (
+            not include_refunded
+            and e["flow_type"] == "expense"
+            and e["refund_status"] == "full_refund"
+        ):
+            hidden_full_refunded += 1
             continue
         if cat_filter and cat_filter not in e["category"].lower():
             continue
@@ -1864,7 +2390,6 @@ def query_ledger_list(
 
     csv_exported: str | None = None
     if csv_path is not None:
-        # Export all matched rows in the selected range/filters to CSV (not artificially capped by terminal limit)
         exported = export_ledger_csv(filtered, csv_path)
         csv_exported = str(exported)
 
@@ -1876,11 +2401,12 @@ def query_ledger_list(
         },
         "count": len(sliced),
         "total_matched": total_matched,
+        "hidden_full_refunded": hidden_full_refunded,
         "dedup_merged_count": meta["dedup_merged_count"],
+        "mac_sms_status": meta["mac_sms_status"],
         "csv_exported": csv_exported,
         "entries": sliced,
     }
-
 
 def query_ledger_categories() -> dict[str, Any]:
     """Return the built-in ledger taxonomy across all four flow types."""

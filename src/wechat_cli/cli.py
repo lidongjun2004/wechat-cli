@@ -221,11 +221,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(p_ledger, suppress_defaults=True)
     ledger_sub = p_ledger.add_subparsers(dest="ledger_action", metavar="<action>")
 
-    p_lsum = ledger_sub.add_parser("summary", help="Summarize real income, expense, refund, transfer, categories, and balances")
+    p_lsum = ledger_sub.add_parser("summary", help="Summarize real income, net expense, refunds, self-transfers, categories, and card balances")
     _add_common_flags(p_lsum, suppress_defaults=True)
     p_lsum.add_argument("--since", help="Start period (YYYY-MM-DD, YYYY-MM, 30d, this-month, last-month, this-year)")
     p_lsum.add_argument("--until", help="End period (YYYY-MM-DD, YYYY-MM, or relative)")
     p_lsum.add_argument("--rules", help=f"Path to ledger_rules.json (default: {DEFAULT_LEDGER_RULES_PATH})")
+    p_lsum.add_argument("--include-sms", dest="include_sms", action="store_true", default=None, help="Include macOS Messages bank SMS alerts (auto-enabled when readable)")
+    p_lsum.add_argument("--no-sms", dest="include_sms", action="store_false", help="Disable macOS Messages bank SMS alerts")
+    p_lsum.add_argument("--sms-db", dest="sms_db", help="Override macOS Messages chat.db path")
 
     p_llist = ledger_sub.add_parser("list", help="List itemized deduplicated ledger transactions (supports --csv)")
     _add_common_flags(p_llist, suppress_defaults=True)
@@ -240,9 +243,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_llist.add_argument("--category", help="Filter by category substring")
     p_llist.add_argument("--channel", help="Filter by payment channel (wechat_balance, wechat_bank_card, alipay, apple_pay, bank_card)")
+    p_llist.add_argument("--include-refunded", action="store_true", help="Include fully refunded ('bought then returned') expenses in output")
     p_llist.add_argument("-n", "--limit", type=int, default=100, help="Maximum rows displayed (default: 100)")
     p_llist.add_argument("--csv", dest="csv_path", help="Export all matched rows in range to UTF-8 BOM CSV file")
     p_llist.add_argument("--rules", help=f"Path to ledger_rules.json (default: {DEFAULT_LEDGER_RULES_PATH})")
+    p_llist.add_argument("--include-sms", dest="include_sms", action="store_true", default=None, help="Include macOS Messages bank SMS alerts (auto-enabled when readable)")
+    p_llist.add_argument("--no-sms", dest="include_sms", action="store_false", help="Disable macOS Messages bank SMS alerts")
+    p_llist.add_argument("--sms-db", dest="sms_db", help="Override macOS Messages chat.db path")
 
     p_lcat = ledger_sub.add_parser("categories", help="Show built-in flow types, categories, and channel taxonomy")
     _add_common_flags(p_lcat, suppress_defaults=True)
@@ -566,6 +573,8 @@ def main(argv: list[str] | None = None) -> int:
                 data = query_ledger_rules_status(rules_override)
                 _emit(data, as_json, format_ledger_rules(data))
                 return 0
+            sms_db_override = Path(args.sms_db).expanduser() if getattr(args, "sms_db", None) else None
+            include_sms_flag = getattr(args, "include_sms", None)
             if action == "list":
                 csv_out = Path(args.csv_path).expanduser() if getattr(args, "csv_path", None) else None
                 data = query_ledger_list(
@@ -576,9 +585,12 @@ def main(argv: list[str] | None = None) -> int:
                     flow_type=getattr(args, "flow_type", "all"),
                     category=getattr(args, "category", None),
                     channel=getattr(args, "channel", None),
+                    include_refunded=bool(getattr(args, "include_refunded", False)),
                     limit=getattr(args, "limit", 100),
                     csv_path=csv_out,
                     rules_path=rules_override,
+                    include_sms=include_sms_flag,
+                    sms_db_path=sms_db_override,
                 )
                 _emit(data, as_json, format_ledger_list(data))
                 return 0
@@ -589,6 +601,8 @@ def main(argv: list[str] | None = None) -> int:
                 since=getattr(args, "since", None),
                 until=getattr(args, "until", None),
                 rules_path=rules_override,
+                include_sms=include_sms_flag,
+                sms_db_path=sms_db_override,
             )
             _emit(data, as_json, format_ledger_summary(data))
             return 0

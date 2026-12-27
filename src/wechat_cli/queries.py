@@ -188,8 +188,10 @@ def query_doctor(store: WeChatStore, config: AppConfig) -> dict[str, Any]:
     )
 
     from .ledger import query_ledger_rules_status
+    from .sms_bank import inspect_mac_sms_db
 
     ledger_rules_info = query_ledger_rules_status()
+    mac_sms_info = inspect_mac_sms_db()
     warnings.extend(ledger_rules_info["warnings"])
 
     return {
@@ -227,6 +229,7 @@ def query_doctor(store: WeChatStore, config: AppConfig) -> dict[str, Any]:
             "todo_only_count": len(config.privacy.todo_only_chats),
         },
         "ledger_rules": ledger_rules_info,
+        "mac_sms": mac_sms_info,
         "warnings": warnings,
     }
 

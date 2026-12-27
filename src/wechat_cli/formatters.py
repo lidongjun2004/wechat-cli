@@ -59,6 +59,10 @@ def format_doctor(data: dict[str, Any]) -> str:
     if lr:
         lr_state = f"exists, mode={lr['mode'] or '?'}" if lr["exists"] else "not created (optional)"
         lines.append(f"- Ledger rules: `{lr['path']}` ({lr_state})")
+    sms = data.get("mac_sms")
+    if sms:
+        sms_state = f"readable ({sms.get('total_messages', 0)} messages)" if sms.get("readable") else sms.get("status", "unavailable")
+        lines.append(f"- macOS Messages SMS: `{sms.get('path', '')}` ({sms_state})")
     if data["warnings"]:
         lines.append("")
         lines.append("## Warnings")
@@ -344,23 +348,24 @@ def format_ledger_summary(data: dict[str, Any]) -> str:
     t = data["totals"]
     c = data["counts"]
     src = data["sources"]
+    sms_st = (src.get("mac_sms_status") or {}).get("status", "n/a")
     lines = [
         f"# Ledger Summary [{period['label']}] ({c['total']} records)",
         f"- Real Income:    {t['income']:.2f} {data['currency']} ({c['income']} tx)",
-        f"- Gross Expense:  {t['gross_expense']:.2f} {data['currency']} ({c['expense']} tx)",
-        f"- Refunds:        {t['refund']:.2f} {data['currency']} ({c['refund']} tx)",
-        f"- Net Expense:    {t['net_expense']:.2f} {data['currency']}",
+        f"- Net Expense:    {t['net_expense']:.2f} {data['currency']} ({c['effective_expense']} effective tx; gross {t['gross_expense']:.2f} - paired refunds {t['paired_refund_offset']:.2f} - unmatched refunds {t['unmatched_refund']:.2f})",
         f"- Net Cashflow:   {t['net_cashflow']:+.2f} {data['currency']}",
-        f"- Self Transfers: {t['transfer']:.2f} {data['currency']} ({c['transfer']} tx, excluded from income/expense)",
-        f"- Sources: pay={src['pay_raw_count']}, bank_biz={src['bank_biz_raw_count']}, dedup_merged={src['dedup_merged_count']}",
+        f"- Self Transfers: {t['transfer']:.2f} {data['currency']} ({c['transfer']} tx, {len(data.get('transfer_pairs') or [])} auto-paired, excluded from income/expense)",
+        f"- Refund Offsets: {c['full_refunded_expense']} full-refunded (excluded from categories), {c['partial_refunded_expense']} partial-refunded, {len(data.get('unmatched_refunds') or [])} unmatched",
+        f"- Sources: pay={src['pay_raw_count']}, bank_biz={src['bank_biz_raw_count']}, mac_sms={src.get('mac_sms_raw_count', 0)} ({sms_st}), dedup_merged={src['dedup_merged_count']}",
     ]
 
     if data["expense_by_category"]:
         lines.append("")
-        lines.append("## Expense by Category")
+        lines.append("## Expense by Category (Net Effective)")
         for row in data["expense_by_category"]:
+            gross_note = f", gross {row['gross_amount']:.2f}" if "gross_amount" in row else ""
             lines.append(
-                f"- {row['category']}: {row['amount']:.2f} {data['currency']} ({row['ratio_pct']:.1f}%, {row['count']} tx)"
+                f"- {row['category']}: {row['amount']:.2f} {data['currency']} ({row['ratio_pct']:.1f}%, {row['count']} tx{gross_note})"
             )
 
     if data["income_by_category"]:
@@ -385,6 +390,14 @@ def format_ledger_summary(data: dict[str, Any]) -> str:
         for row in data["transfer_by_category"]:
             lines.append(
                 f"- {row['category']}: {row['amount']:.2f} {data['currency']} ({row['count']} tx)"
+            )
+    if data.get("refunded_pairs"):
+        lines.append("")
+        lines.append(f"## Refunded Pairs ({len(data['refunded_pairs'])})")
+        for rp in data["refunded_pairs"][:10]:
+            lines.append(
+                f"- [{rp['refund_time']}] {rp['merchant']} ({rp['category']}): "
+                f"-{rp['refund_amount']:.2f}/{rp['original_amount']:.2f} -> net {rp['effective_amount']:.2f} ({rp['refund_status']})"
             )
 
     if data["card_balances"]:
@@ -416,8 +429,13 @@ def format_ledger_list(data: dict[str, Any]) -> str:
         merged = " [merged]" if len(e.get("merged_sources") or []) > 1 else ""
         bal = f" (bal: {e['balance_after']:.2f})" if e.get("balance_after") is not None else ""
         desc = f" — {e['description']}" if e.get("description") and e["description"] != e["merchant"] else ""
+        ref_note = ""
+        if e.get("refund_status") == "partial_refund":
+            ref_note = f" [net {e['effective_amount']:.2f}, refunded {e['refunded_amount']:.2f}]"
+        elif e.get("refund_status") == "full_refund":
+            ref_note = " [FULL REFUND -> net 0.00]"
         lines.append(
-            f"- [{e['time']}] ({e['flow_type']}/{e['category']}) {e['amount']:.2f} {e['currency']} | "
+            f"- [{e['time']}] ({e['flow_type']}/{e['category']}) {e['amount']:.2f} {e['currency']}{ref_note} | "
             f"{e['merchant']}{desc} | {e['channel_label']}{card}{bal}{merged}"
         )
     return "\n".join(lines)

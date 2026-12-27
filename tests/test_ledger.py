@@ -440,6 +440,7 @@ def test_ledger_end_to_end_dedup_transfer_refund_rules_and_csv(
             str(cfg_file),
             "--rules",
             str(rules_file),
+            "--no-sms",
             "--json",
         ],
     )
@@ -452,14 +453,23 @@ def test_ledger_end_to_end_dedup_transfer_refund_rules_and_csv(
     assert summary["totals"]["net_cashflow"] == 5911.0
     # Transfers: 500 (withdrawal) + 1000 (lingqiantong) + 800 (credit card) + 2000 (self name) = 4300.0
     assert summary["totals"]["transfer"] == 4300.0
-    assert summary["counts"] == {"total": 10, "expense": 4, "income": 1, "transfer": 4, "refund": 1}
+    assert summary["counts"] == {
+        "total": 10,
+        "expense": 4,
+        "effective_expense": 4,
+        "full_refunded_expense": 0,
+        "partial_refunded_expense": 1,
+        "income": 1,
+        "transfer": 4,
+        "refund": 1,
+    }
     assert summary["sources"]["dedup_merged_count"] == 1
 
     exp_cats = {r["category"]: r["amount"] for r in summary["expense_by_category"]}
     assert exp_cats == {
         "支付宝快捷/未细分银行扣款": 50.0,
-        "餐饮": 25.5,
         "学习与资料": 18.0,
+        "餐饮": 15.0,
         "交通出行": 6.0,
     }
     inc_cats = {r["category"]: r["amount"] for r in summary["income_by_category"]}
@@ -485,6 +495,7 @@ def test_ledger_end_to_end_dedup_transfer_refund_rules_and_csv(
             str(rules_file),
             "--csv",
             str(csv_out),
+            "--no-sms",
             "--json",
         ],
     )
@@ -515,6 +526,7 @@ def test_ledger_end_to_end_dedup_transfer_refund_rules_and_csv(
             str(cfg_file),
             "--rules",
             str(rules_file),
+            "--no-sms",
             "--json",
         ],
     )
