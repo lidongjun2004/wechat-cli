@@ -111,6 +111,33 @@ def format_chats(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_record_tree(items: list[dict[str, Any]], indent: int = 2) -> list[str]:
+    """Render nested merge-forward chat record items with indentation per level."""
+    out: list[str] = []
+    pad = " " * indent
+    for item in items:
+        who = item.get("sender") or ""
+        when = item.get("time") or ""
+        head = " ".join(p for p in (f"[{when}]" if when else "", f"{who}:" if who else "") if p)
+        body = (item.get("content") or "").replace("\n", " ")
+        out.append(f"{pad}- {head} {body}".rstrip() if head else f"{pad}- {body}")
+        sub = item.get("items")
+        if isinstance(sub, list) and sub:
+            out.extend(_format_record_tree(sub, indent=indent + 2))
+    return out
+
+
+def _append_message_lines(lines: list[str], m: dict[str, Any], prefix_mark: str = "") -> None:
+    sender = m.get("sender_name") or m.get("sender") or ""
+    prefix = f"[{m['time']}] {sender}: " if sender else f"[{m['time']}] "
+    lines.append(f"{prefix_mark}{prefix}{m['summary']}")
+    if m.get("kind") == "merge_forward":
+        extra_items = (m.get("extra") or {}).get("items")
+        if isinstance(extra_items, list) and extra_items:
+            base_indent = len(prefix_mark) + 2 if prefix_mark else 2
+            lines.extend(_format_record_tree(extra_items, indent=base_indent))
+
+
 def format_unread(data: dict[str, Any]) -> str:
     lines = [f"# Unread Chats ({data['count']} chats, {data['total_unread']} unread messages)"]
     for item in data["chats"]:
@@ -121,9 +148,7 @@ def format_unread(data: dict[str, Any]) -> str:
         if item.get("privacy_notice"):
             lines.append(f"> {item['privacy_notice']}")
         for m in item["messages"]:
-            sender = m.get("sender_name") or m.get("sender") or ""
-            prefix = f"[{m['time']}] {sender}: " if sender else f"[{m['time']}] "
-            lines.append(f"- {prefix}{m['summary']}")
+            _append_message_lines(lines, m, prefix_mark="- ")
     return "\n".join(lines)
 
 
@@ -133,9 +158,7 @@ def format_messages(data: dict[str, Any]) -> str:
     if data.get("privacy_notice"):
         lines.append(f"> {data['privacy_notice']}")
     for m in data["messages"]:
-        sender = m.get("sender_name") or m.get("sender") or ""
-        prefix = f"[{m['time']}] {sender}: " if sender else f"[{m['time']}] "
-        lines.append(f"{prefix}{m['summary']}")
+        _append_message_lines(lines, m, prefix_mark="")
     return "\n".join(lines)
 
 
@@ -145,9 +168,7 @@ def format_context(data: dict[str, Any]) -> str:
         lines.append(f"> {data['privacy_notice']}")
     for m in data["messages"]:
         marker = ">> " if m.get("is_anchor") else "   "
-        sender = m.get("sender_name") or m.get("sender") or ""
-        prefix = f"[{m['time']}] {sender}: " if sender else f"[{m['time']}] "
-        lines.append(f"{marker}{prefix}{m['summary']}")
+        _append_message_lines(lines, m, prefix_mark=marker)
     return "\n".join(lines)
 
 
@@ -236,11 +257,25 @@ def format_solitaires(data: dict[str, Any]) -> str:
     lines = [f"# Solitaires ({data['count']})"]
     for s in data["solitaires"]:
         boundary = f" [{s['privacy_boundary']}]" if s.get("privacy_boundary") else ""
-        lines.append(f"- [{s['time']}] {s['chat_name']}{boundary}: {s['header'] or '(untitled)'}")
-        for entry in s["entries"][:15]:
-            lines.append(f"  {entry}")
-        if len(s["entries"]) > 15:
-            lines.append(f"  ... (+{len(s['entries']) - 15} more)")
+        title = s.get("title") or s.get("header") or "(untitled)"
+        count_part = f" ({s.get('item_count', len(s.get('items') or []))}条)" if s.get("items") else ""
+        lines.append(f"- [{s['time']}] {s['chat_name']}{boundary}: {title}{count_part}")
+        if s.get("desc"):
+            lines.append(f"  说明: {s['desc']}")
+        structured_items = s.get("items") or []
+        if structured_items:
+            for it in structured_items[:20]:
+                who = f" ({it['participant_name']})" if it.get("participant_name") else ""
+                lines.append(f"  {it['index']}. {it['content']}{who}")
+            if len(structured_items) > 20:
+                lines.append(f"  ... (+{len(structured_items) - 20} more)")
+        else:
+            for entry in (s.get("entries") or [])[:20]:
+                lines.append(f"  {entry}")
+            if len(s.get("entries") or []) > 20:
+                lines.append(f"  ... (+{len(s['entries']) - 20} more)")
+        if s.get("footer"):
+            lines.append(f"  尾注: {s['footer']}")
     return "\n".join(lines)
 
 

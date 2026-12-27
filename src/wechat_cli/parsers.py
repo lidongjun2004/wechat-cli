@@ -219,30 +219,186 @@ class ParsedMessage:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
-def _parse_record_items(record_xml_str: str) -> list[dict[str, str]]:
+MAX_RECORD_DEPTH = 5
+MAX_RECORD_ITEMS_PER_LEVEL = 200
+
+_RECORD_DATATYPE_KIND: dict[str, str] = {
+    "1": "text",
+    "2": "image",
+    "3": "voice",
+    "4": "video",
+    "5": "link",
+    "6": "location",
+    "8": "file",
+    "15": "video",
+    "16": "sticker",
+    "17": "merge_forward",
+    "19": "miniprogram",
+    "21": "note_record",
+    "22": "finder",
+    "23": "finder_live",
+    "26": "finder",
+    "37": "sticker",
+}
+
+
+def _extract_nested_record_root(dataitem: ET.Element) -> ET.Element | None:
+    """Locate nested <recordinfo> element or XML text inside a dt=17/21 dataitem."""
+    rec_xml = dataitem.find("recordxml")
+    if rec_xml is not None:
+        ri = rec_xml.find("recordinfo")
+        if ri is not None:
+            return ri
+        if rec_xml.text and "<" in rec_xml.text:
+            parsed = safe_parse_xml(html.unescape(rec_xml.text))
+            if parsed is not None:
+                return parsed.find("recordinfo") or parsed
+    rec_item_txt = _text(dataitem, "recorditem")
+    if rec_item_txt and "<" in rec_item_txt:
+        parsed = safe_parse_xml(rec_item_txt)
+        if parsed is not None:
+            return parsed.find("recordinfo") or parsed
+    desc_raw = _text(dataitem, "datadesc")
+    if "<recordinfo" in desc_raw:
+        parsed = safe_parse_xml(desc_raw)
+        if parsed is not None:
+            return parsed.find("recordinfo") or parsed
+    return None
+
+
+def _parse_record_element(
+    record_root: ET.Element,
+    depth: int = 1,
+    max_depth: int = MAX_RECORD_DEPTH,
+) -> list[dict[str, Any]]:
+    """Recursively expand a <recordinfo> element into structured items up to max_depth."""
+    target = record_root if record_root.tag == "recordinfo" else (record_root.find("recordinfo") or record_root)
+    datalist = target.find("datalist")
+    if datalist is None:
+        return []
+
+    items: list[dict[str, Any]] = []
+    for dataitem in datalist.findall("dataitem")[:MAX_RECORD_ITEMS_PER_LEVEL]:
+        sender = _text(dataitem, "sourcename")
+        time_str = _text(dataitem, "sourcetime")
+        datatype = dataitem.attrib.get("datatype", "").strip()
+        kind = _RECORD_DATATYPE_KIND.get(datatype, f"type_{datatype}" if datatype else "unknown")
+        title = _text(dataitem, "datatitle")
+        desc = _text(dataitem, "datadesc")
+
+        entry: dict[str, Any] = {
+            "sender": sender,
+            "time": time_str,
+            "datatype": datatype,
+            "kind": kind,
+            "depth": depth,
+            "content": "",
+        }
+
+        if datatype == "1":
+            refer = dataitem.find("refermsgitem")
+            if refer is not None:
+                ref_name = _text(refer, "displayname") or "某人"
+                ref_content = _text(refer, "content") or _text(refer, "referdesc")
+                if ref_content and len(ref_content) > 100:
+                    ref_content = ref_content[:97] + "..."
+                entry["content"] = f"{desc} [引用 {ref_name}: {ref_content}]" if ref_content else desc
+            else:
+                entry["content"] = desc or title
+        elif datatype == "2":
+            fmt = _text(dataitem, "datafmt")
+            entry["content"] = f"[图片.{fmt}]" if fmt else "[图片]"
+        elif datatype == "3":
+            dur = _text(dataitem, "duration")
+            entry["content"] = f"[语音 {dur}s]" if dur.isdigit() and int(dur) > 0 else "[语音]"
+        elif datatype in ("4", "15"):
+            dur = _text(dataitem, "duration")
+            entry["content"] = f"[视频 {dur}s]" if dur.isdigit() and int(dur) > 0 else "[视频]"
+        elif datatype == "5":
+            wu = dataitem.find("weburlitem")
+            link_title = title or _text(wu, "title")
+            link_url = _text(wu, "link") or _text(wu, "url") or _text(dataitem, "link")
+            entry["content"] = f"[链接] {link_title}" + (f" ({link_url})" if link_url else "")
+            if link_url:
+                entry["url"] = link_url
+        elif datatype == "6":
+            loc = dataitem.find("locitem")
+            poi = _text(loc, "poiname")
+            label = _text(loc, "label")
+            place = " - ".join(p for p in (poi, label) if p) or desc or "未知位置"
+            entry["content"] = f"[位置] {place}"
+        elif datatype == "8":
+            size_str = _text(dataitem, "datasize")
+            size_bytes = int(size_str) if size_str.isdigit() else None
+            size_h = format_bytes(size_bytes)
+            fname = title or desc or "未命名文件"
+            entry["content"] = f"[文件] {fname}" + (f" ({size_h})" if size_h else "")
+            entry["filename"] = fname
+            if size_bytes is not None:
+                entry["size_bytes"] = size_bytes
+        elif datatype == "19":
+            ab = dataitem.find("appbranditem")
+            app_name = _text(ab, "sourcedisplayname") or _text(ab, "username") or "小程序"
+            entry["content"] = f"[小程序:{app_name}] {title}" if title else f"[小程序:{app_name}]"
+        elif datatype in ("16", "37"):
+            entry["content"] = "[表情]"
+        elif datatype in ("17", "21"):
+            nested_root = _extract_nested_record_root(dataitem)
+            nested_title = title or (_text(nested_root, "title") if nested_root is not None else "") or (
+                "合并转发" if datatype == "17" else "笔记记录"
+            )
+            label_tag = "[合并转发]" if datatype == "17" else "[嵌套记录]"
+            if depth >= max_depth:
+                entry["title"] = nested_title
+                entry["truncated_depth"] = True
+                entry["content"] = f"{label_tag} {nested_title} [达到最大展开深度 {max_depth} 层，已截断]"
+                entry["items"] = []
+            elif nested_root is not None:
+                sub_items = _parse_record_element(nested_root, depth=depth + 1, max_depth=max_depth)
+                entry["title"] = nested_title
+                entry["item_count"] = len(sub_items)
+                entry["items"] = sub_items
+                entry["content"] = f"{label_tag} {nested_title} ({len(sub_items)}条)"
+            else:
+                entry["title"] = nested_title
+                entry["content"] = f"{label_tag} {nested_title}" + (f": {desc}" if desc and "<" not in desc else "")
+                entry["items"] = []
+        elif datatype in ("22", "23", "26"):
+            entry["content"] = f"[视频号] {title or desc}".strip()
+        else:
+            entry["content"] = desc or title or f"[{kind}]"
+
+        items.append(entry)
+    return items
+
+
+def _count_record_stats(items: list[dict[str, Any]]) -> tuple[int, int]:
+    """Return (total_item_count, max_depth_reached) across a recursive record item tree."""
+    total = 0
+    max_d = 0
+    for item in items:
+        total += 1
+        d = int(item.get("depth") or 1)
+        if d > max_d:
+            max_d = d
+        sub = item.get("items")
+        if isinstance(sub, list) and sub:
+            sub_total, sub_max = _count_record_stats(sub)
+            total += sub_total
+            if sub_max > max_d:
+                max_d = sub_max
+    return total, max_d
+
+
+def _parse_record_items(
+    record_xml_str: str,
+    max_depth: int = MAX_RECORD_DEPTH,
+) -> list[dict[str, Any]]:
+    """Parse merge-forward <recorditem> XML recursively into nested structured items."""
     root = safe_parse_xml(record_xml_str)
     if root is None:
         return []
-    items: list[dict[str, str]] = []
-    for dataitem in root.findall(".//datalist/dataitem"):
-        sender = _text(dataitem, "sourcename")
-        time_str = _text(dataitem, "sourcetime")
-        desc = _text(dataitem, "datadesc") or _text(dataitem, "datatitle")
-        datatype = dataitem.attrib.get("datatype", "")
-        if not desc and datatype == "2":
-            desc = "[图片]"
-        elif not desc and datatype == "4":
-            desc = "[视频]"
-        elif not desc and datatype == "8":
-            desc = f"[文件] {_text(dataitem, 'datatitle')}"
-        items.append(
-            {
-                "sender": sender,
-                "time": time_str,
-                "content": desc,
-            }
-        )
-    return items
+    return _parse_record_element(root, depth=1, max_depth=max_depth)
 
 
 def _parse_refer_msg(appmsg: ET.Element) -> dict[str, Any]:
@@ -372,11 +528,14 @@ def _parse_appmsg(root: ET.Element, sub_type: int) -> ParsedMessage:
             },
         )
 
-    # Merge-forward chat record (19)
+    # Merge-forward chat record (19) — supports recursive nested chat records
     if effective_sub == 19:
         record_raw = _text(appmsg, "recorditem")
-        items = _parse_record_items(record_raw) if record_raw else []
-        summary = f"[合并转发] {title}" + (f" ({len(items)}条)" if items else "")
+        items = _parse_record_items(record_raw, max_depth=MAX_RECORD_DEPTH) if record_raw else []
+        total_items, max_depth_reached = _count_record_stats(items)
+        nested_note = f", {max_depth_reached}层" if max_depth_reached > 1 else ""
+        count_note = f" ({total_items}条{nested_note})" if total_items else ""
+        summary = f"[合并转发] {title}{count_note}"
         return ParsedMessage(
             kind="merge_forward",
             summary=summary,
@@ -384,7 +543,9 @@ def _parse_appmsg(root: ET.Element, sub_type: int) -> ParsedMessage:
                 "title": title,
                 "description": des,
                 "item_count": len(items),
-                "items": items[:30],
+                "total_items": total_items,
+                "max_depth": max_depth_reached,
+                "items": items,
             },
         )
 
@@ -407,11 +568,20 @@ def _parse_appmsg(root: ET.Element, sub_type: int) -> ParsedMessage:
 
     # Group solitaire message (53)
     if effective_sub == 53:
-        first_line = title.splitlines()[0].strip() if title else "群接龙"
+        sol_info = _text(appmsg, "solitaire_info")
+        parsed_sol = parse_solitaire_record(
+            header="",
+            footer="",
+            content=title,
+            solitaire_string=sol_info,
+        )
+        sol_title = parsed_sol["title"] or "群接龙"
+        cnt = parsed_sol["item_count"]
+        summary = f"[接龙] {sol_title}" + (f" ({cnt}条)" if cnt else "")
         return ParsedMessage(
             kind="solitaire",
-            summary=f"[接龙] {first_line}",
-            extra={"title": title},
+            summary=summary,
+            extra=parsed_sol,
         )
 
     # Music / media share card (62 / 3 / 4)
@@ -1078,4 +1248,137 @@ def parse_favorite_item(
         "url": url,
         "tags": tags or [],
         "extra": extra,
+    }
+
+_SOLITAIRE_LINE_RE = re.compile(r"^\s*(\d+)\s*[.、:：)\]]\s*(.+?)\s*$")
+_SOLITAIRE_TAG_RE = re.compile(r"^#接龙\s*")
+
+
+def _extract_solitaire_header_parts(header_text: str, xml_title: str = "", xml_example: str = "") -> tuple[str, str]:
+    """Split a solitaire header into (title, desc) after removing leading #接龙 marker."""
+    cleaned_lines: list[str] = []
+    for raw_line in (header_text or "").splitlines():
+        line = _SOLITAIRE_TAG_RE.sub("", raw_line).strip()
+        if line:
+            cleaned_lines.append(line)
+
+    if cleaned_lines:
+        title = cleaned_lines[0]
+        desc_parts = cleaned_lines[1:]
+        if xml_example and xml_example not in title and not any(xml_example in d for d in desc_parts):
+            desc_parts.append(f"例: {xml_example}")
+        return title, "\n".join(desc_parts)
+
+    title = xml_title.strip()
+    desc = f"例: {xml_example}" if xml_example else ""
+    return title, desc
+
+
+def parse_solitaire_record(
+    header: str = "",
+    footer: str = "",
+    content: str = "",
+    solitaire_string: str = "",
+) -> dict[str, Any]:
+    """Parse a WeChat 4.x solitaire row (``<solitaire>`` XML, ``<appmsg>`` XML, or plain text).
+
+    Returns clean structured fields (``title``, ``desc``, ``items``, ``entries``, ``sid``, ``creator``)
+    and never leaks raw XML strings into ``entries`` or ``items``.
+    """
+    header_clean = header.strip()
+    footer_clean = footer.strip()
+    content_clean = content.strip()
+    sol_str = solitaire_string.strip()
+
+    sid = ""
+    creator = ""
+    xml_title = ""
+    xml_example = ""
+    separator = "."
+    items: list[dict[str, Any]] = []
+
+    # Unwrap <appmsg> if solitaire_string or content is wrapped in an appmsg XML envelope
+    xml_candidate = sol_str if "<" in sol_str else (content_clean if "<" in content_clean else "")
+    root = safe_parse_xml(xml_candidate) if xml_candidate else None
+    if root is not None and (root.tag == "msg" or root.find(".//appmsg") is not None):
+        appmsg = root.find(".//appmsg") if root.tag != "appmsg" else root
+        if appmsg is not None:
+            app_title = _text(appmsg, "title")
+            if app_title and not content_clean:
+                content_clean = app_title
+            nested_sol = _text(appmsg, "solitaire_info")
+            root = safe_parse_xml(nested_sol) if nested_sol else None
+
+    if root is not None and (root.tag == "solitaire" or root.find("solitaire") is not None):
+        sol_node = root if root.tag == "solitaire" else root.find("solitaire")
+        assert sol_node is not None
+        sid = _text(sol_node, "sid")
+        creator = _text(sol_node, "au")
+        xml_title = _text(sol_node, "tt") or _text(sol_node, "tl")
+        xml_example = _text(sol_node, "ex")
+        separator = _text(sol_node, "s") or "."
+
+        for pos, inode in enumerate(sol_node.findall("content/i"), start=1):
+            body = _text(inode, "c")
+            participant = _text(inode, "u")
+            ts_str = _text(inode, "t")
+            ts_val = int(ts_str) if ts_str.isdigit() and len(ts_str) >= 9 else 0
+            # Note: <r> stores "offset-length" character range in WeChat 4.x, not the item index.
+            if body:
+                items.append(
+                    {
+                        "index": pos,
+                        "content": body,
+                        "participant": participant,
+                        "timestamp": ts_val,
+                    }
+                )
+
+    # Extract missing header lines from plain content, and fall back to numbered-line parsing when XML has no <i> items
+    plain_source = content_clean if "<" not in content_clean else (sol_str if "<" not in sol_str else "")
+    if plain_source and (not items or not header_clean):
+        header_lines_collected: list[str] = []
+        seen_item = False
+        need_items = not items
+        for raw_line in plain_source.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            m = _SOLITAIRE_LINE_RE.match(line)
+            if m:
+                seen_item = True
+                if need_items:
+                    items.append(
+                        {
+                            "index": int(m.group(1)),
+                            "content": m.group(2).strip(),
+                            "participant": "",
+                            "timestamp": 0,
+                        }
+                    )
+            elif not seen_item:
+                header_lines_collected.append(line)
+        if not header_clean and header_lines_collected:
+            header_clean = "\n".join(header_lines_collected)
+
+    # Clean XML out of header/footer if any unexpectedly arrived
+    if "<" in header_clean and ">" in header_clean:
+        header_clean = _strip_tags(header_clean)
+    if "<" in footer_clean and ">" in footer_clean:
+        footer_clean = _strip_tags(footer_clean)
+
+    title, desc = _extract_solitaire_header_parts(header_clean, xml_title=xml_title, xml_example=xml_example)
+    sep_disp = f"{separator} " if separator in (".", ":") else (separator if separator in ("、", "：") else ". ")
+    entries = [f"{it['index']}{sep_disp}{it['content']}" for it in items]
+
+    return {
+        "sid": sid,
+        "title": title,
+        "desc": desc,
+        "header": header_clean,
+        "footer": footer_clean,
+        "creator": creator,
+        "item_count": len(items),
+        "items": items,
+        "entries": entries,
     }

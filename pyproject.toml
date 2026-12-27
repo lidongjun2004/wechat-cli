@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "wechat-cli"
-version = "0.2.0"
+version = "0.2.1"
 description = "Read-only CLI & incremental SQLCipher 4 sync engine for local WeChat 4.x SQLite databases"
 readme = "README.md"
 license = { text = "MIT" }

@@ -28,6 +28,7 @@ from .parsers import (
     parse_message,
     parse_moment_xml,
     parse_pay_record,
+    parse_solitaire_record,
 )
 from .voice import (
     decode_voice_to_wav,
@@ -1420,14 +1421,40 @@ def query_solitaires(
             ).fetchall()
 
             for header, footer, content, sol_str, active_time in rows:
-                raw_text = str(sol_str or content or "").strip()
-                entries = [line.strip() for line in raw_text.splitlines() if line.strip()]
+                parsed_sol = parse_solitaire_record(
+                    header=str(header or ""),
+                    footer=str(footer or ""),
+                    content=str(content or ""),
+                    solitaire_string=str(sol_str or ""),
+                )
+                creator_id = parsed_sol["creator"]
+                parsed_items: list[dict[str, Any]] = []
+                for it in parsed_sol["items"]:
+                    p_id = it.get("participant") or ""
+                    p_ts = int(it.get("timestamp") or 0)
+                    parsed_items.append(
+                        {
+                            "index": it["index"],
+                            "content": it["content"],
+                            "participant": p_id,
+                            "participant_name": store.display_name(p_id) if p_id else "",
+                            "timestamp": p_ts,
+                            "time": format_timestamp(p_ts),
+                        }
+                    )
                 record: dict[str, Any] = {
                     "chat": chat_user,
                     "chat_name": chat_name,
-                    "header": str(header or "").strip(),
-                    "footer": str(footer or "").strip(),
-                    "entries": entries,
+                    "sid": parsed_sol["sid"],
+                    "title": parsed_sol["title"],
+                    "desc": parsed_sol["desc"],
+                    "header": parsed_sol["header"],
+                    "footer": parsed_sol["footer"],
+                    "creator": creator_id,
+                    "creator_name": store.display_name(creator_id) if creator_id else "",
+                    "item_count": len(parsed_items),
+                    "items": parsed_items,
+                    "entries": parsed_sol["entries"],
                     "active_time": int(active_time or 0),
                     "time": format_timestamp(active_time),
                 }
