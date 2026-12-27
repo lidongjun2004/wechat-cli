@@ -232,7 +232,10 @@ _EXPENSE_CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "港铁",
             "MTR",
             "公交",
-            "一卡通",
+            "北京一卡通",
+            "交通一卡通",
+            "公交一卡通",
+            "市政交通一卡通",
             "八达通",
             "Octopus",
             "乘车码",
@@ -282,7 +285,10 @@ _EXPENSE_CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "续费凭证",
             "自动续费",
             "App Store",
-            "Apple",
+            "Apple Store",
+            "Apple.com",
+            "Apple Music",
+            "Apple One",
             "iCloud",
             "OpenAI",
             "ChatGPT",
@@ -332,6 +338,11 @@ _EXPENSE_CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "Airbnb",
             "途家",
             "酒店",
+            "hotel",
+            "resort",
+            "hostel",
+            "agoda",
+            "booking.com",
             "民宿",
             "宾馆",
             "旅馆",
@@ -393,6 +404,8 @@ _EXPENSE_CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "电影",
             "影城",
             "影院",
+            "cinema",
+            "multiplex",
             "猫眼",
             "淘票票",
             "大麦",
@@ -593,6 +606,12 @@ _EXPENSE_CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "沙拉",
             "烘焙",
             "面包",
+            "好利来",
+            "味多美",
+            "鲍师傅",
+            "巴黎贝甜",
+            "稻香村",
+            "泸溪河",
             "甜品",
             "蛋糕",
             "冰淇淋",
@@ -1381,10 +1400,11 @@ def classify_ledger_entry(
                     return "income", cat, f"builtin:income:{kw}"
         return "income", "其他收入", "fallback:income"
 
-    # 6. Expense — check specific merchant/title keywords first
+    # 6. Expense — check specific merchant/title keywords first (strip bank boilerplate "Apple Pay" / "招行一卡通")
+    exp_hay = re.sub(r"apple\s*pay|招商银行一卡通|招行一卡通|一卡通", " ", hay_lower, flags=re.IGNORECASE)
     for cat, kws in _EXPENSE_CATEGORY_RULES:
         for kw in kws:
-            if kw.lower() in hay_lower:
+            if kw.lower() in exp_hay:
                 return "expense", cat, f"builtin:expense:{kw}"
 
     # 7. Unclassified bank/SMS quick-pay / Alipay / Apple Pay alerts (without granular merchant)

@@ -520,3 +520,107 @@ def test_three_source_dedup_category_refund_netting_and_dual_card_self_transfer(
     jacket = next(e for e in lst_all["entries"] if e["merchant"] == "优衣库官方旗舰店")
     assert jacket["refund_status"] == "full_refund"
     assert jacket["effective_amount"] == 0.0
+
+def test_sms_false_positive_rejection_and_regression_cases() -> None:
+    """Verify marketing, limit, activation, pre-auth, hotline/percentage numbers, and disclaimers never pollute ledger."""
+    ts = int(dt.datetime(2027, 1, 15, 12, 0, 0).timestamp())
+
+    # 1. Hotline number (95559) & 100% marketing SMS must be rejected
+    assert (
+        parse_bank_sms_text(
+            "【交通银行】月月有礼！领取1元云网券，可用于商户出示付款码使用，详询95559，拒收请回复R。",
+            "1069000095559",
+            ts,
+            101,
+        )
+        is None
+    )
+    assert (
+        parse_bank_sms_text(
+            "【交通银行】免费赢1-88元消费红包，100%有奖！参与活动，详询95559，拒收请回复R。",
+            "1069000095559",
+            ts,
+            102,
+        )
+        is None
+    )
+    # 2. Card limit / non-counter daily limit / Apple Pay activation notices must be rejected
+    assert (
+        parse_bank_sms_text(
+            "【招商银行】尊敬的客户，您的万事达借记卡1122境外POS免密支付每日交易上限为人民币2000.00元。",
+            "95555",
+            ts,
+            103,
+        )
+        is None
+    )
+    assert (
+        parse_bank_sms_text(
+            "【招商银行】尊敬的客户，已将您开立的尾号1122账户的非柜面渠道支出限额设置为日限额50000.00元。",
+            "95555",
+            ts,
+            104,
+        )
+        is None
+    )
+    assert (
+        parse_bank_sms_text(
+            "【招商银行】您尾号为0009的一闪通（Apple Pay）已启用，将直接沿用尾号1122一卡通的资金及密码。",
+            "95555",
+            ts,
+            105,
+        )
+        is None
+    )
+    assert (
+        parse_bank_sms_text(
+            "【招商银行】尊敬的客户，持万事达借记卡境外消费享笔笔0.5%汇率补贴！",
+            "95555",
+            ts,
+            106,
+        )
+        is None
+    )
+    # 3. Pre-authorization hold must be rejected (only settled charge counts)
+    assert (
+        parse_bank_sms_text(
+            "【招商银行】您绑定在Apple Pay上的账户1122（设备卡号0099）于01月05日18:44在DemoCinema预授权冻结HKD110.00（人民币93.72），请留意后续扣款通知",
+            "95555",
+            ts,
+            107,
+        )
+        is None
+    )
+    # 4. Settled Apple Pay charge must parse cleanly & extract merchant (NOT classify as Apple electronics)
+    settled = parse_bank_sms_text(
+        "【招商银行】您绑定在Apple Pay上的账户1122（设备卡号0099）于01月06日16:57在AlipayHK*Multiplex Cinema完成扣款人民币93.72",
+        "95555",
+        ts,
+        108,
+    )
+    assert settled is not None
+    assert settled["amount"] == 93.72
+    assert settled["card_last4"] == "1122"
+    assert "Multiplex Cinema" in settled["merchant"]
+
+    # 5. Conditional disclaimer "如汇款信息有误，银行将退回处理" must NOT flip incoming transfer into refund
+    incoming = parse_bank_sms_text(
+        "DemoSender向您尾号3344的账户汇入10000.00元，如汇款信息有误，银行将退回处理。【工商银行】",
+        "95588",
+        ts,
+        109,
+    )
+    assert incoming is not None
+    assert incoming["raw_flow"] == "income"
+    assert incoming["amount"] == 10000.0
+
+    # 6. Pending uncredited transfer notice must be rejected
+    assert (
+        parse_bank_sms_text(
+            "DemoSender向您汇款10,000.00元，款项尚未入账，请在2027年01月10日24:00前回复确认收款。【工商银行】",
+            "95588",
+            ts,
+            110,
+        )
+        is None
+    )
