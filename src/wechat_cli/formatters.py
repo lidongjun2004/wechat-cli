@@ -55,6 +55,10 @@ def format_doctor(data: dict[str, Any]) -> str:
     )
     lines.append(f"- `excluded_chats`: {p['excluded_count']} configured")
     lines.append(f"- `todo_only_chats`: {p['todo_only_count']} configured")
+    lr = data.get("ledger_rules")
+    if lr:
+        lr_state = f"exists, mode={lr['mode'] or '?'}" if lr["exists"] else "not created (optional)"
+        lines.append(f"- Ledger rules: `{lr['path']}` ({lr_state})")
     if data["warnings"]:
         lines.append("")
         lines.append("## Warnings")
@@ -333,4 +337,114 @@ def format_voice_list(data: dict[str, Any]) -> str:
             f"- [{v['time']}] id={v['voice_id']} | {v['chat_name']}{boundary} | "
             f"{v['format']} ({v['size_bytes']} B){cached}"
         )
+    return "\n".join(lines)
+
+def format_ledger_summary(data: dict[str, Any]) -> str:
+    period = data["period"]
+    t = data["totals"]
+    c = data["counts"]
+    src = data["sources"]
+    lines = [
+        f"# Ledger Summary [{period['label']}] ({c['total']} records)",
+        f"- Real Income:    {t['income']:.2f} {data['currency']} ({c['income']} tx)",
+        f"- Gross Expense:  {t['gross_expense']:.2f} {data['currency']} ({c['expense']} tx)",
+        f"- Refunds:        {t['refund']:.2f} {data['currency']} ({c['refund']} tx)",
+        f"- Net Expense:    {t['net_expense']:.2f} {data['currency']}",
+        f"- Net Cashflow:   {t['net_cashflow']:+.2f} {data['currency']}",
+        f"- Self Transfers: {t['transfer']:.2f} {data['currency']} ({c['transfer']} tx, excluded from income/expense)",
+        f"- Sources: pay={src['pay_raw_count']}, bank_biz={src['bank_biz_raw_count']}, dedup_merged={src['dedup_merged_count']}",
+    ]
+
+    if data["expense_by_category"]:
+        lines.append("")
+        lines.append("## Expense by Category")
+        for row in data["expense_by_category"]:
+            lines.append(
+                f"- {row['category']}: {row['amount']:.2f} {data['currency']} ({row['ratio_pct']:.1f}%, {row['count']} tx)"
+            )
+
+    if data["income_by_category"]:
+        lines.append("")
+        lines.append("## Income by Source")
+        for row in data["income_by_category"]:
+            lines.append(
+                f"- {row['category']}: {row['amount']:.2f} {data['currency']} ({row['ratio_pct']:.1f}%, {row['count']} tx)"
+            )
+
+    if data["expense_by_channel"]:
+        lines.append("")
+        lines.append("## Expense by Channel")
+        for row in data["expense_by_channel"]:
+            lines.append(
+                f"- {row['label']}: {row['amount']:.2f} {data['currency']} ({row['ratio_pct']:.1f}%, {row['count']} tx)"
+            )
+
+    if data["transfer_by_category"]:
+        lines.append("")
+        lines.append("## Internal Transfers (Excluded)")
+        for row in data["transfer_by_category"]:
+            lines.append(
+                f"- {row['category']}: {row['amount']:.2f} {data['currency']} ({row['count']} tx)"
+            )
+
+    if data["card_balances"]:
+        lines.append("")
+        lines.append("## Latest Visible Card Balances")
+        for b in data["card_balances"]:
+            card_tag = f" (*{b['card_last4']})" if b.get("card_last4") else ""
+            lines.append(
+                f"- {b['bank_name']}{card_tag}: {b['balance']:.2f} {b['currency']} (as of {b['time']})"
+            )
+
+    if src.get("rules_warnings"):
+        lines.append("")
+        lines.append("## Rule Warnings")
+        for w in src["rules_warnings"]:
+            lines.append(f"- {w}")
+    return "\n".join(lines)
+
+
+def format_ledger_list(data: dict[str, Any]) -> str:
+    period = data["period"]
+    lines = [
+        f"# Ledger Entries [{period['label']}] ({data['count']}/{data['total_matched']} shown, dedup_merged={data['dedup_merged_count']})"
+    ]
+    if data.get("csv_exported"):
+        lines.append(f"- CSV exported: `{data['csv_exported']}`")
+    for e in data["entries"]:
+        card = f" {e['bank_name']}*{e['card_last4']}" if e.get("card_last4") else (f" {e['bank_name']}" if e.get("bank_name") else "")
+        merged = " [merged]" if len(e.get("merged_sources") or []) > 1 else ""
+        bal = f" (bal: {e['balance_after']:.2f})" if e.get("balance_after") is not None else ""
+        desc = f" — {e['description']}" if e.get("description") and e["description"] != e["merchant"] else ""
+        lines.append(
+            f"- [{e['time']}] ({e['flow_type']}/{e['category']}) {e['amount']:.2f} {e['currency']} | "
+            f"{e['merchant']}{desc} | {e['channel_label']}{card}{bal}{merged}"
+        )
+    return "\n".join(lines)
+
+
+def format_ledger_categories(data: dict[str, Any]) -> str:
+    lines = ["# Ledger Categories"]
+    for ft, info in data["flow_types"].items():
+        lines.append(f"\n## {ft} ({info['label']})")
+        lines.append("- " + "、".join(info["categories"]))
+    lines.append("\n## Channels")
+    for k, v in data["channels"].items():
+        lines.append(f"- `{k}`: {v}")
+    return "\n".join(lines)
+
+
+def format_ledger_rules(data: dict[str, Any]) -> str:
+    state = f"exists (mode={data['mode'] or '?'})" if data["exists"] else "not created"
+    c = data["counts"]
+    lines = [
+        f"# Ledger Rules [{state}]",
+        f"- Path: `{data['path']}`",
+        f"- self_names: {c['self_names']} | self_cards: {c['self_cards']} | transfer_keywords: {c['transfer_keywords']}",
+        f"- merchant_category_overrides: {c['merchant_category_overrides']} | income_keywords: {c['income_keywords']} | ignore_keywords: {c['ignore_keywords']}",
+    ]
+    if data.get("warnings"):
+        lines.append("- Warnings:")
+        for w in data["warnings"]:
+            lines.append(f"  - {w}")
     return "\n".join(lines)

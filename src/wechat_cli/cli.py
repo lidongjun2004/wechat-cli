@@ -22,6 +22,10 @@ from .formatters import (
     format_friend_requests,
     format_json,
     format_keys_verify,
+    format_ledger_categories,
+    format_ledger_list,
+    format_ledger_rules,
+    format_ledger_summary,
     format_media_files,
     format_media_images,
     format_messages,
@@ -33,6 +37,14 @@ from .formatters import (
     format_sync,
     format_unread,
     format_voice_list,
+)
+from .ledger import (
+    DEFAULT_LEDGER_RULES_PATH,
+    init_ledger_rules,
+    query_ledger_categories,
+    query_ledger_list,
+    query_ledger_rules_status,
+    query_ledger_summary,
 )
 from .queries import (
     AmbiguousChatError,
@@ -200,6 +212,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_pay.add_argument("--until", help="End time filter")
     p_pay.add_argument("--direction", choices=("all", "expense", "income", "refund", "summary", "notice"), default="all", help="Filter by bill direction")
     p_pay.add_argument("-n", "--limit", type=int, default=50, help="Maximum bills to return (default: 50)")
+
+    # ledger
+    p_ledger = sub.add_parser(
+        "ledger",
+        help="Zero-manual personal ledger merging WeChat Pay & bank alerts with transfer/refund separation",
+    )
+    _add_common_flags(p_ledger, suppress_defaults=True)
+    ledger_sub = p_ledger.add_subparsers(dest="ledger_action", metavar="<action>")
+
+    p_lsum = ledger_sub.add_parser("summary", help="Summarize real income, expense, refund, transfer, categories, and balances")
+    _add_common_flags(p_lsum, suppress_defaults=True)
+    p_lsum.add_argument("--since", help="Start period (YYYY-MM-DD, YYYY-MM, 30d, this-month, last-month, this-year)")
+    p_lsum.add_argument("--until", help="End period (YYYY-MM-DD, YYYY-MM, or relative)")
+    p_lsum.add_argument("--rules", help=f"Path to ledger_rules.json (default: {DEFAULT_LEDGER_RULES_PATH})")
+
+    p_llist = ledger_sub.add_parser("list", help="List itemized deduplicated ledger transactions (supports --csv)")
+    _add_common_flags(p_llist, suppress_defaults=True)
+    p_llist.add_argument("--since", help="Start period (YYYY-MM-DD, YYYY-MM, 30d, this-month, last-month)")
+    p_llist.add_argument("--until", help="End period")
+    p_llist.add_argument(
+        "--type",
+        dest="flow_type",
+        choices=("all", "expense", "income", "transfer", "refund"),
+        default="all",
+        help="Filter by flow_type",
+    )
+    p_llist.add_argument("--category", help="Filter by category substring")
+    p_llist.add_argument("--channel", help="Filter by payment channel (wechat_balance, wechat_bank_card, alipay, apple_pay, bank_card)")
+    p_llist.add_argument("-n", "--limit", type=int, default=100, help="Maximum rows displayed (default: 100)")
+    p_llist.add_argument("--csv", dest="csv_path", help="Export all matched rows in range to UTF-8 BOM CSV file")
+    p_llist.add_argument("--rules", help=f"Path to ledger_rules.json (default: {DEFAULT_LEDGER_RULES_PATH})")
+
+    p_lcat = ledger_sub.add_parser("categories", help="Show built-in flow types, categories, and channel taxonomy")
+    _add_common_flags(p_lcat, suppress_defaults=True)
+
+    p_lrules = ledger_sub.add_parser("rules", help="Inspect or initialize local 0600 ledger_rules.json")
+    _add_common_flags(p_lrules, suppress_defaults=True)
+    p_lrules.add_argument("rules_action", nargs="?", choices=("show", "init"), default="show", help="show (default) or init")
+    p_lrules.add_argument("--rules", help=f"Path to ledger_rules.json (default: {DEFAULT_LEDGER_RULES_PATH})")
+    p_lrules.add_argument("--force", action="store_true", help="Overwrite existing rules file when using init")
 
     # biz
     p_biz = sub.add_parser("biz", help="Query service/official account template cards and articles")
@@ -495,6 +547,50 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
             )
             _emit(data, as_json, format_pay(data))
+            return 0
+
+        if args.command == "ledger":
+            action = args.ledger_action or "summary"
+            rules_override = Path(args.rules).expanduser() if getattr(args, "rules", None) else None
+            if action == "categories":
+                data = query_ledger_categories()
+                _emit(data, as_json, format_ledger_categories(data))
+                return 0
+            if action == "rules":
+                if getattr(args, "rules_action", "show") == "init":
+                    created = init_ledger_rules(rules_override, overwrite=bool(getattr(args, "force", False)))
+                    data = query_ledger_rules_status(created)
+                    data["created"] = True
+                    _emit(data, as_json, f"Created ledger rules (0600): {created}\n" + format_ledger_rules(data))
+                    return 0
+                data = query_ledger_rules_status(rules_override)
+                _emit(data, as_json, format_ledger_rules(data))
+                return 0
+            if action == "list":
+                csv_out = Path(args.csv_path).expanduser() if getattr(args, "csv_path", None) else None
+                data = query_ledger_list(
+                    store,
+                    config,
+                    since=getattr(args, "since", None),
+                    until=getattr(args, "until", None),
+                    flow_type=getattr(args, "flow_type", "all"),
+                    category=getattr(args, "category", None),
+                    channel=getattr(args, "channel", None),
+                    limit=getattr(args, "limit", 100),
+                    csv_path=csv_out,
+                    rules_path=rules_override,
+                )
+                _emit(data, as_json, format_ledger_list(data))
+                return 0
+            # default: summary
+            data = query_ledger_summary(
+                store,
+                config,
+                since=getattr(args, "since", None),
+                until=getattr(args, "until", None),
+                rules_path=rules_override,
+            )
+            _emit(data, as_json, format_ledger_summary(data))
             return 0
 
         if args.command == "biz":

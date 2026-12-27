@@ -8,6 +8,7 @@ Fast, zero-intrusion, **read-only** CLI and independent **SQLCipher 4 incrementa
 - **Strictly read-only query engine**: Opens decrypted SQLite files via `mode=ro&immutable=1` (falling back to `mode=ro` + `PRAGMA query_only=ON`).
 - **Fast FTS5 shadow search + multi-word AND**: Queries WeChat's `message_fts.db` shadow tables (`message_fts_v4_*_content`) in parallel with `biz_message_*.db` (including WCDB zstd compressed cards), supporting space-separated multi-keyword AND matching with zero early-stop truncation.
 - **Full WeChat 4.x rich message expansion**: Transparently decompresses WCDB zstd (`WCDB_CT=4`) BLOBs and expands link cards, mini-programs, files with sizes, quote replies, transfers, red packets, locations, merge-forwarded threads, group solitaires, share cards, and cached voice transcripts.
+- **Zero-manual personal ledger (`ledger`)**: Merges WeChat Pay vouchers with bank official-account transaction alerts (ICBC, CMB, CCB, ABC, BOC, etc.), cross-source deduplicates card charges (±180s + exact amount), strictly isolates self-transfers (WeChat balance withdrawal/top-up, Lingqiantong/wealth transfers, credit card repayments, custom self rules) as `transfer`, nets out refunds (`net_expense`), tracks visible card balances, and exports JSON/CSV.
 - **Structured WeChat Pay & Biz cards**: Extracts merchants, amounts, currencies, payment methods, directions (`expense`/`income`/`refund`/`summary`/`notice`), and totals from `gh_3dfda90e39d6` and service-account `mmreader/template_detail` cards.
 - **Daily & AI briefing essentials**:
   - `unread`: Single-command unread chat aggregator with recent expanded messages + privacy notices.
@@ -100,6 +101,13 @@ wechat-cli context "Study Group" --server-id 1234567890 --before 10 --after 10
 wechat-cli search "invoice pdf" --since 30d
 wechat-cli search "slides" --chat "Study Group" --no-biz --json
 
+# Zero-manual personal ledger (summary, itemized list, CSV, categories & 0600 rules)
+wechat-cli ledger summary --since this-month
+wechat-cli ledger summary --since 2027-01 --json
+wechat-cli ledger list --since 30d --type expense --csv ./expenses.csv
+wechat-cli ledger categories
+wechat-cli ledger rules init
+
 # WeChat Pay bills & service account cards
 wechat-cli pay --since 2026-12-01 --until 2026-12-31
 wechat-cli pay --merchant "Cafe" --direction expense --json
@@ -129,6 +137,7 @@ wechat-cli voice transcribe 1234567890 --language zh --json
 # Refresh changed WAL frames once, then read structured JSON
 wechat-cli sync --json
 wechat-cli unread --messages-per-chat 5 --json
+wechat-cli ledger summary --since this-month --json
 wechat-cli pay --since yesterday --json
 wechat-cli biz --since 24h --exclude-pay --json
 wechat-cli moments --interactions --unread-only --json

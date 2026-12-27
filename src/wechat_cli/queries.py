@@ -187,6 +187,11 @@ def query_doctor(store: WeChatStore, config: AppConfig) -> dict[str, Any]:
         and db_report["session.db"]["readable"]
     )
 
+    from .ledger import query_ledger_rules_status
+
+    ledger_rules_info = query_ledger_rules_status()
+    warnings.extend(ledger_rules_info["warnings"])
+
     return {
         "ok": core_ok,
         "db_dir": str(inv.db_dir),
@@ -221,6 +226,7 @@ def query_doctor(store: WeChatStore, config: AppConfig) -> dict[str, Any]:
             "excluded_count": len(config.privacy.excluded_chats),
             "todo_only_count": len(config.privacy.todo_only_chats),
         },
+        "ledger_rules": ledger_rules_info,
         "warnings": warnings,
     }
 
