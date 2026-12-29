@@ -1,3 +1,5 @@
+> ⚠️ **Archived / 已迁移**：本仓库已合并入统一 Monorepo [**lidongjun2004/ldj-cli**](https://github.com/lidongjun2004/ldj-cli)（子目录 [`wechat-cli/`](https://github.com/lidongjun2004/ldj-cli/tree/main/wechat-cli)），后续维护、Bug 修复与新版本均在 `ldj-cli` 中进行。
+
 # wechat-cli
 
 Fast, zero-intrusion, **read-only** CLI and independent **SQLCipher 4 incremental decryptor** for local WeChat 4.x SQLite databases. Built for both daily human terminal use (checking bills, searching chats, reading Moments/favorites, exporting media) and AI Agent automation via clean `--json` output.
